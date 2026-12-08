@@ -337,7 +337,12 @@ app.post('/v1/devices/:id/watch', async (req, res) => {
 
 app.post('/v1/devices/:id/unwatch', async (req, res) => {
     const id = normalizeId(req.params.id);
-    if (id && devices[id]) { devices[id].is_watched = false; pushUpdate(devices[id]); await saveDevices(); }
+    if (id && devices[id]) {
+        devices[id].is_watched = false;
+        devices[id].watcher_name = "";
+        pushUpdate(devices[id]);
+        await saveDevices();
+    }
     res.sendStatus(200);
 });
 
