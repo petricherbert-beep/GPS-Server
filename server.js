@@ -81,6 +81,7 @@ function toClientDevice(d = {}) {
         battery: d.battery,
         alarmActive: !!d.alarm_active,
         isLocked: !!d.is_locked,
+        isWifiLocked: !!d.is_wifi_locked,
         isWatched: !!d.is_watched,
         fcmToken: d.fcm_token || "",
         geofenceEvent: d.geofence_event || "",
@@ -114,12 +115,18 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
     if (raw.lat !== undefined) d.lat = Number(raw.lat);
     if (raw.lon !== undefined) d.lon = Number(raw.lon);
 
-    // Optional Booleans
-    if (raw.alarm_active !== undefined) d.alarm_active = robustBool(raw.alarm_active);
-    else if (raw.alarmActive !== undefined) d.alarm_active = robustBool(raw.alarmActive);
+    // Historical offline points must not roll back the current alarm state.
+    const isOfflinePoint = raw.offline !== undefined && robustBool(raw.offline);
+    if (!isOfflinePoint) {
+        if (raw.alarm_active !== undefined) d.alarm_active = robustBool(raw.alarm_active);
+        else if (raw.alarmActive !== undefined) d.alarm_active = robustBool(raw.alarmActive);
+    }
 
     if (raw.is_locked !== undefined) d.is_locked = robustBool(raw.is_locked);
     else if (raw.isLocked !== undefined) d.is_locked = robustBool(raw.isLocked);
+
+    if (raw.is_wifi_locked !== undefined) d.is_wifi_locked = robustBool(raw.is_wifi_locked);
+    else if (raw.isWifiLocked !== undefined) d.is_wifi_locked = robustBool(raw.isWifiLocked);
 
     if (raw.is_watched !== undefined) d.is_watched = robustBool(raw.is_watched);
     else if (raw.isWatched !== undefined) d.is_watched = robustBool(raw.isWatched);
@@ -195,13 +202,17 @@ function pushUpdate(device, signal = null) {
 }
 
 async function sendFcm(targetId, payload) {
-    if (!firebaseReady) return;
+    if (!firebaseReady) return false;
     const dev = devices[targetId];
-    if (!dev?.fcm_token) return;
+    if (!dev?.fcm_token) return false;
     try {
         const stringData = Object.fromEntries(Object.entries(payload).map(([k, v]) => [k, String(v ?? '')]));
         await admin.messaging().send({ token: dev.fcm_token, data: stringData, android: { priority: 'high' } });
-    } catch (e) { console.error(`FCM Failed for ${targetId}:`, e.message); }
+        return true;
+    } catch (e) {
+        console.error(`FCM Failed for ${targetId}:`, e.message);
+        return false;
+    }
 }
 
 // --- APP & STORAGE ---
@@ -265,17 +276,31 @@ app.post('/v1/location/batch', bodyParser.raw({ type: 'application/x-protobuf', 
 
 app.post('/v1/devices/:id/alarm', async (req, res) => {
     const id = normalizeId(req.params.id);
-    if (id && devices[id]) {
-        const active = req.query.active === 'true';
-        if (devices[id].alarm_active !== active) {
-            devices[id].alarm_active = active; pushUpdate(devices[id]);
-            await sendFcm(id, { type: active ? 'alarm' : 'stop_alarm', deviceId: id, message: active ? "Alarm!" : "Stop" });
-            if (active) {
-                const notify = { type: 'remote_alarm_start', deviceId: id, name: devices[id].name || "Gerät", title: "ALARM!", message: `${devices[id].name || id} hat einen Alarm!` };
-                Object.values(devices).forEach(t => { if(t.fcm_token && t.device_id !== id) sendFcm(t.device_id, notify); });
-            }
-            await saveDevices();
-        }
+    if (!id || !devices[id]) return res.sendStatus(404);
+
+    const active = req.query.active === 'true';
+    const changed = devices[id].alarm_active !== active;
+    devices[id].alarm_active = active;
+    if (changed || !active) {
+        pushUpdate(devices[id]);
+        await saveDevices();
+    }
+
+    // Always deliver stop commands: server state may already be false while a
+    // device is still sounding due to a missed push or stale local state.
+    const shouldSendCommand = changed || !active;
+    if (shouldSendCommand) {
+        const delivered = await sendFcm(id, {
+            type: active ? 'alarm' : 'stop_alarm',
+            deviceId: id,
+            message: active ? "Alarm!" : "Stop"
+        });
+        if (!delivered) return res.status(503).json({ error: "Alarm command could not be delivered to the device" });
+    }
+
+    if (active && changed) {
+        const notify = { type: 'remote_alarm_start', deviceId: id, name: devices[id].name || "Gerät", title: "ALARM!", message: `${devices[id].name || id} hat einen Alarm!` };
+        Object.values(devices).forEach(t => { if(t.fcm_token && t.device_id !== id) sendFcm(t.device_id, notify); });
     }
     res.sendStatus(200);
 });
@@ -290,7 +315,7 @@ app.post('/v1/devices/:id/break-lock', async (req, res) => {
     const id = normalizeId(req.params.id);
     if (id && devices[id]) {
         devices[id].is_locked = false;
-        devices[id].alarm_active = false;
+        devices[id].is_wifi_locked = false;
         pushUpdate(devices[id]);
         sendFcm(id, { type: 'break_lock', deviceId: id });
         await saveDevices();
