@@ -35,8 +35,10 @@ const GRPC_PORT = process.env.GRPC_PORT || 50051;
 const DATA_FILE = path.join(__dirname, 'devices.json');
 const GEOFENCE_FILE = path.join(__dirname, 'geofences.json');
 const TELEMETRY_DIR = path.join(__dirname, 'telemetry');
+const LOG_DIR = path.join(__dirname, 'server_logs');
 
 await fs.mkdir(TELEMETRY_DIR, { recursive: true }).catch(() => {});
+await fs.mkdir(LOG_DIR, { recursive: true }).catch(() => {});
 
 let devices = {};
 let geofences = {};
@@ -280,8 +282,8 @@ app.post('/v1/devices/:id/alarm', async (req, res) => {
 
     const active = req.query.active === 'true';
     const changed = devices[id].alarm_active !== active;
-    devices[id].alarm_active = active;
-    if (changed || !active) {
+    if (changed) {
+        devices[id].alarm_active = active;
         pushUpdate(devices[id]);
         await saveDevices();
     }
@@ -298,9 +300,23 @@ app.post('/v1/devices/:id/alarm', async (req, res) => {
         if (!delivered) return res.status(503).json({ error: "Alarm command could not be delivered to the device" });
     }
 
-    if (active && changed) {
-        const notify = { type: 'remote_alarm_start', deviceId: id, name: devices[id].name || "Gerät", title: "ALARM!", message: `${devices[id].name || id} hat einen Alarm!` };
-        Object.values(devices).forEach(t => { if(t.fcm_token && t.device_id !== id) sendFcm(t.device_id, notify); });
+    if (changed) {
+        const name = devices[id].name || "Gerät";
+        const notify = {
+            type: active ? 'remote_alarm_start' : 'remote_alarm_stop',
+            deviceId: id,
+            name,
+            title: active ? "ALARM!" : "Alarm beendet",
+            message: active ? `${name} hat einen Alarm!` : `Der Alarm von ${name} wurde beendet.`
+        };
+        const recipients = Object.values(devices).filter(t => t.fcm_token && t.device_id !== id);
+        const results = await Promise.all(recipients.map(async target => ({
+            deviceId: target.device_id,
+            delivered: await sendFcm(target.device_id, notify)
+        })));
+        results.filter(result => !result.delivered).forEach(result => {
+            console.warn(`Remote alarm notification failed for ${result.deviceId}`);
+        });
     }
     res.sendStatus(200);
 });
@@ -357,6 +373,57 @@ app.get('/v1/telemetry/download/:id', async (req, res) => {
 app.post('/v1/devices/:id/request-telemetry', (req, res) => {
     sendFcm(normalizeId(req.params.id), { type: 'request_telemetry' });
     res.sendStatus(200);
+});
+
+// --- CENTRAL TELEMETRY LOGS ---
+app.post('/v1/telemetry/logs', bodyParser.json({ limit: '2mb' }), async (req, res) => {
+    try {
+        const { deviceId, traceId, logs } = req.body || {};
+        const id = normalizeId(deviceId);
+        const headerId = normalizeId(req.headers['x-device-id']);
+        if (!id || id !== headerId || !Array.isArray(logs) || logs.length === 0 || logs.length > 1000) {
+            return res.sendStatus(400);
+        }
+        if (!/^[a-z0-9_-]{1,128}$/.test(id)) return res.sendStatus(400);
+
+        const file = path.join(LOG_DIR, `${id}.jsonl`);
+        const lines = logs.map(e => {
+            if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+            return JSON.stringify({
+                ...e,
+                device_id: id,
+                received_at: Date.now(),
+                trace_id: e.trace_id || traceId || null
+            });
+        });
+        if (lines.some(line => line === null)) return res.sendStatus(400);
+
+        await fs.appendFile(file, lines.join('\n') + '\n');
+        res.sendStatus(200);
+    } catch(e) {
+        console.error('Log ingest failed:', e.message);
+        res.sendStatus(500);
+    }
+});
+
+app.get('/v1/telemetry/logs', async (req, res) => {
+    try {
+        const id = normalizeId(req.query.deviceId);
+        const parsedLimit = Number.parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 1000) : 100;
+        if (!id || !/^[a-z0-9_-]{1,128}$/.test(id)) return res.sendStatus(400);
+
+        const file = path.join(LOG_DIR, `${id}.jsonl`);
+        try {
+            const content = await fs.readFile(file, 'utf8');
+            const lines = content.trim().split('\n').filter(Boolean).slice(-limit);
+            res.json({ deviceId: id, count: lines.length, logs: lines.map(l => JSON.parse(l)) });
+        } catch(e) {
+            res.json({ deviceId: id, count: 0, logs: [] });
+        }
+    } catch(e) {
+        res.sendStatus(500);
+    }
 });
 
 app.get('/v1/geofences', (req, res) => res.json(Object.values(geofences)));
