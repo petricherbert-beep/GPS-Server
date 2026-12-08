@@ -36,6 +36,8 @@ const DATA_FILE = path.join(__dirname, 'devices.json');
 const GEOFENCE_FILE = path.join(__dirname, 'geofences.json');
 const TELEMETRY_DIR = path.join(__dirname, 'telemetry');
 const LOG_DIR = path.join(__dirname, 'server_logs');
+const TELEMETRY_RETENTION_MS = 24 * 60 * 60 * 1000;
+const TELEMETRY_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
 
 await fs.mkdir(TELEMETRY_DIR, { recursive: true }).catch(() => {});
 await fs.mkdir(LOG_DIR, { recursive: true }).catch(() => {});
@@ -44,6 +46,8 @@ let devices = {};
 let geofences = {};
 let firebaseReady = false;
 const grpcStreams = new Map();
+const logFileLocks = new Map();
+let telemetryCleanupPromise = null;
 
 // --- PROTOBUF ---
 const PROTO_PATH = path.join(__dirname, 'tracking.proto');
@@ -64,6 +68,95 @@ function robustBool(v) {
     if (typeof v === 'boolean') return v;
     if (typeof v === 'string') return v.toLowerCase() === 'true';
     return Number(v) === 1;
+}
+
+async function withLogFileLock(id, operation) {
+    const previous = logFileLocks.get(id) || Promise.resolve();
+    let release;
+    const current = new Promise(resolve => { release = resolve; });
+    logFileLocks.set(id, current);
+    await previous;
+    try {
+        return await operation();
+    } finally {
+        release();
+        if (logFileLocks.get(id) === current) logFileLocks.delete(id);
+    }
+}
+
+async function cleanupTelemetryData() {
+    if (telemetryCleanupPromise) return telemetryCleanupPromise;
+    telemetryCleanupPromise = (async () => {
+        const cutoff = Date.now() - TELEMETRY_RETENTION_MS;
+        let deletedFiles = 0;
+        let removedLogEntries = 0;
+
+        const telemetryFiles = await fs.readdir(TELEMETRY_DIR, { withFileTypes: true });
+        for (const entry of telemetryFiles) {
+            if (!entry.isFile() || !/^telemetry_[a-z0-9_-]+_\d+\.bin$/i.test(entry.name)) continue;
+            const file = path.join(TELEMETRY_DIR, entry.name);
+            try {
+                const stat = await fs.stat(file);
+                if (stat.mtimeMs < cutoff) {
+                    await fs.unlink(file);
+                    deletedFiles++;
+                }
+            } catch (e) {
+                if (e.code !== 'ENOENT') console.error(`Telemetry file cleanup failed for ${entry.name}:`, e.message);
+            }
+        }
+
+        const logFiles = await fs.readdir(LOG_DIR, { withFileTypes: true });
+        for (const entry of logFiles) {
+            if (!entry.isFile() || !/^[a-z0-9_-]{1,128}\.jsonl$/i.test(entry.name)) continue;
+            const id = entry.name.slice(0, -'.jsonl'.length);
+            const file = path.join(LOG_DIR, entry.name);
+            try {
+                const removed = await withLogFileLock(id, async () => {
+                    const content = await fs.readFile(file, 'utf8');
+                    const lines = content.split('\n').filter(Boolean);
+                    const retained = [];
+                    let removedCount = 0;
+                    for (const line of lines) {
+                        try {
+                            const log = JSON.parse(line);
+                            const timestamp = Number(log.received_at ?? log.ts);
+                            if (Number.isFinite(timestamp) && timestamp >= cutoff) retained.push(line);
+                            else removedCount++;
+                        } catch (e) {
+                            console.error(`Malformed telemetry log retained in ${entry.name}:`, e.message);
+                            retained.push(line);
+                        }
+                    }
+
+                    if (removedCount > 0) {
+                        if (retained.length === 0) {
+                            await fs.unlink(file);
+                        } else {
+                            const temporaryFile = `${file}.${process.pid}.tmp`;
+                            try {
+                                await fs.writeFile(temporaryFile, `${retained.join('\n')}\n`);
+                                await fs.rename(temporaryFile, file);
+                            } finally {
+                                await fs.unlink(temporaryFile).catch(e => {
+                                    if (e.code !== 'ENOENT') throw e;
+                                });
+                            }
+                        }
+                    }
+                    return removedCount;
+                });
+                removedLogEntries += removed;
+            } catch (e) {
+                if (e.code !== 'ENOENT') console.error(`Telemetry log cleanup failed for ${entry.name}:`, e.message);
+            }
+        }
+
+        console.log(`Telemetry retention cleanup: removed ${removedLogEntries} log entries and ${deletedFiles} binary files.`);
+    })().finally(() => {
+        telemetryCleanupPromise = null;
+    });
+    return telemetryCleanupPromise;
 }
 
 async function saveDevices() {
@@ -398,7 +491,7 @@ app.post('/v1/telemetry/logs', bodyParser.json({ limit: '2mb' }), async (req, re
         });
         if (lines.some(line => line === null)) return res.sendStatus(400);
 
-        await fs.appendFile(file, lines.join('\n') + '\n');
+        await withLogFileLock(id, () => fs.appendFile(file, lines.join('\n') + '\n'));
         res.sendStatus(200);
     } catch(e) {
         console.error('Log ingest failed:', e.message);
@@ -516,6 +609,16 @@ async function initFirebase() {
 }
 
 async function start() {
+    try {
+        await cleanupTelemetryData();
+    } catch (e) {
+        console.error('Initial telemetry retention cleanup failed:', e.message);
+    }
+    const telemetryCleanupTimer = setInterval(() => {
+        cleanupTelemetryData().catch(e => console.error('Scheduled telemetry retention cleanup failed:', e.message));
+    }, TELEMETRY_CLEANUP_INTERVAL_MS);
+    telemetryCleanupTimer.unref();
+
     try {
         const stored = JSON.parse(await fs.readFile(DATA_FILE, 'utf8'));
         const migrated = {};
