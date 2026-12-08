@@ -410,18 +410,54 @@ app.get('/v1/telemetry/logs', async (req, res) => {
     try {
         const id = normalizeId(req.query.deviceId);
         const parsedLimit = Number.parseInt(req.query.limit, 10);
-        const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 1000) : 100;
         if (!id || !/^[a-z0-9_-]{1,128}$/.test(id)) return res.sendStatus(400);
+
+        const parseTimestamp = (value) => {
+            if (value === undefined) return null;
+            if (typeof value !== 'string' || value.trim() === '') return NaN;
+            const numeric = Number(value);
+            const timestamp = Number.isFinite(numeric) ? numeric : Date.parse(value);
+            return Number.isFinite(timestamp) ? timestamp : NaN;
+        };
+        const from = parseTimestamp(req.query.from);
+        const to = parseTimestamp(req.query.to);
+        if (Number.isNaN(from) || Number.isNaN(to) || (from !== null && to !== null && from > to)) {
+            return res.status(400).json({ error: 'Invalid time range; use epoch milliseconds or ISO-8601 timestamps.' });
+        }
+        const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 10000) : 1000;
+        const component = typeof req.query.component === 'string' ? req.query.component.trim() : '';
+        const event = typeof req.query.event === 'string' ? req.query.event.trim() : '';
+        const traceId = typeof req.query.traceId === 'string' ? req.query.traceId.trim() : '';
 
         const file = path.join(LOG_DIR, `${id}.jsonl`);
         try {
             const content = await fs.readFile(file, 'utf8');
-            const lines = content.trim().split('\n').filter(Boolean).slice(-limit);
-            res.json({ deviceId: id, count: lines.length, logs: lines.map(l => JSON.parse(l)) });
+            const matchingLogs = content.split('\n').filter(Boolean)
+                .map(line => JSON.parse(line))
+                .filter(log => {
+                    const timestamp = Number(log.ts);
+                    return Number.isFinite(timestamp) &&
+                        (from === null || timestamp >= from) &&
+                        (to === null || timestamp <= to) &&
+                        (!component || log.component === component) &&
+                        (!event || log.event === event) &&
+                        (!traceId || log.trace_id === traceId);
+                });
+            const logs = matchingLogs.slice(-limit);
+            res.json({
+                deviceId: id,
+                count: logs.length,
+                matchedCount: matchingLogs.length,
+                truncated: matchingLogs.length > limit,
+                filters: { from, to, component: component || null, event: event || null, traceId: traceId || null },
+                logs
+            });
         } catch(e) {
-            res.json({ deviceId: id, count: 0, logs: [] });
+            if (e.code === 'ENOENT') return res.json({ deviceId: id, count: 0, matchedCount: 0, truncated: false, logs: [] });
+            throw e;
         }
     } catch(e) {
+        console.error('Log query failed:', e.message);
         res.sendStatus(500);
     }
 });
