@@ -47,6 +47,7 @@ let geofences = {};
 let firebaseReady = false;
 const grpcStreams = new Map();
 const logFileLocks = new Map();
+const pendingBreakLockCommands = new Map();
 let telemetryCleanupPromise = null;
 
 // --- PROTOBUF ---
@@ -422,13 +423,67 @@ app.post('/v1/devices/:id/wakeup', async (req, res) => {
 
 app.post('/v1/devices/:id/break-lock', async (req, res) => {
     const id = normalizeId(req.params.id);
-    if (id && devices[id]) {
+    if (!id || !devices[id]) return res.sendStatus(404);
+
+    const commandId = crypto.randomUUID();
+    const acknowledgementToken = crypto.randomBytes(32).toString('hex');
+    const command = { commandId, acknowledgementToken, createdAt: Date.now(), acknowledged: false };
+    pendingBreakLockCommands.set(id, command);
+    const delivered = await sendFcm(id, {
+        type: 'break_lock',
+        deviceId: id,
+        commandId,
+        acknowledgementToken
+    });
+    if (!delivered) {
+        if (pendingBreakLockCommands.get(id) === command) pendingBreakLockCommands.delete(id);
+        console.warn(`Break-lock push delivery failed for ${id}`);
+        return res.status(503).json({ commandId, status: 'delivery_failed' });
+    }
+
+    res.status(202).json({ commandId, status: 'sent' });
+});
+
+app.get('/v1/devices/:id/break-lock/:commandId', (req, res) => {
+    const id = normalizeId(req.params.id);
+    const command = id ? pendingBreakLockCommands.get(id) : null;
+    if (!command || command.commandId !== req.params.commandId) return res.sendStatus(404);
+    if (Date.now() - command.createdAt > 5 * 60 * 1000) {
+        pendingBreakLockCommands.delete(id);
+        return res.sendStatus(410);
+    }
+    res.status(command.acknowledged ? 200 : 202).json({
+        commandId: command.commandId,
+        status: command.acknowledged ? 'acknowledged' : 'sent'
+    });
+});
+
+app.post('/v1/devices/:id/break-lock/ack', bodyParser.json({ limit: '16kb' }), async (req, res) => {
+    const id = normalizeId(req.params.id);
+    const senderId = normalizeId(req.headers['x-device-id']);
+    const command = id ? pendingBreakLockCommands.get(id) : null;
+    const receivedToken = req.body?.acknowledgementToken;
+    const tokenMatches = typeof receivedToken === 'string' &&
+        receivedToken.length === command?.acknowledgementToken.length &&
+        crypto.timingSafeEqual(Buffer.from(receivedToken), Buffer.from(command.acknowledgementToken));
+    if (!id || senderId !== id || !command ||
+        req.body?.commandId !== command.commandId ||
+        !tokenMatches) {
+        return res.sendStatus(409);
+    }
+    if (Date.now() - command.createdAt > 5 * 60 * 1000) {
+        pendingBreakLockCommands.delete(id);
+        return res.sendStatus(410);
+    }
+
+    command.acknowledged = true;
+    if (devices[id]) {
         devices[id].is_locked = false;
         devices[id].is_wifi_locked = false;
         pushUpdate(devices[id]);
-        sendFcm(id, { type: 'break_lock', deviceId: id });
         await saveDevices();
     }
+    console.log(`Break-lock acknowledged by ${id} (${command.commandId})`);
     res.sendStatus(200);
 });
 
