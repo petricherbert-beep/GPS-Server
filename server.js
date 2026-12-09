@@ -331,11 +331,36 @@ app.use((req, res, next) => {
     next();
 });
 
-app.get('/v1/devices', (req, res) => res.json(Object.values(devices).map(toClientDevice)));
+app.get('/v1/devices', (req, res) => res.json(
+    Object.values(devices)
+        .filter(d => d.lat !== undefined && d.lon !== undefined)
+        .map(toClientDevice)
+));
 app.get('/v1/devices/:id', (req, res) => {
     const id = normalizeId(req.params.id);
     if (id && devices[id]) res.json(toClientDevice(devices[id]));
     else res.sendStatus(404);
+});
+
+app.post('/v1/device/register-fcm', bodyParser.json({ limit: '16kb' }), async (req, res) => {
+    const rawId = req.body?.deviceId || req.body?.device_id;
+    const id = typeof rawId === 'string' ? normalizeId(rawId) : null;
+    const senderId = normalizeId(req.headers['x-device-id']);
+    const token = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+    if (!id || id !== senderId || id.length > 128 || !token || token.length > 8192) {
+        return res.status(400).json({ error: 'Valid deviceId and fcmToken are required' });
+    }
+
+    const device = devices[id] || { device_id: id };
+    device.fcm_token = token;
+    devices[id] = device;
+    try {
+        await fs.writeFile(DATA_FILE, JSON.stringify(devices, null, 2));
+    } catch (e) {
+        console.error(`Failed to persist FCM registration for ${id}:`, e.message);
+        return res.status(500).json({ error: 'FCM registration could not be saved' });
+    }
+    return res.status(200).json({ status: 'registered' });
 });
 
 app.post('/v1/location', bodyParser.raw({ type: 'application/x-protobuf', limit: '1mb' }), bodyParser.json(), async (req, res) => {
@@ -695,7 +720,9 @@ grpcServer.addService(trackingProto.TrackingService.service, {
         const metaKey = call.metadata.get('x-api-key')?.[0];
         const reqKey = call.request?.api_key;
         if (metaKey !== API_KEY && reqKey !== API_KEY) return cb({ code: grpc.status.UNAUTHENTICATED });
-        cb(null, { devices: Object.values(devices).map(d => DeviceLocationProto.create(d)) });
+        cb(null, { devices: Object.values(devices)
+            .filter(d => d.lat !== undefined && d.lon !== undefined)
+            .map(d => DeviceLocationProto.create(d)) });
     },
     TrackLocation: (call) => {
         if (call.metadata.get('x-api-key')?.[0] !== API_KEY) {
