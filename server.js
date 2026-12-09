@@ -523,6 +523,54 @@ app.post('/v1/devices/:id/request-telemetry', (req, res) => {
     res.sendStatus(200);
 });
 
+app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req, res) => {
+    const type = typeof req.body?.type === 'string' ? req.body.type : '';
+    const targetId = normalizeId(req.body?.targetDeviceId);
+    const sourceId = normalizeId(req.body?.sourceDeviceId);
+    const allowedTypes = new Set([
+        'geofence_event',
+        'accident_alert',
+        'alarm',
+        'stop_alarm',
+        'wakeup',
+        'proximity_alert'
+    ]);
+
+    if (!allowedTypes.has(type)) {
+        return res.status(400).json({ error: 'Unsupported notification test type' });
+    }
+    if (!targetId || !sourceId || !devices[targetId] || !devices[sourceId]) {
+        return res.status(404).json({ error: 'Source or target device is not registered' });
+    }
+
+    const source = devices[sourceId];
+    const payload = {
+        type,
+        deviceId: targetId,
+        name: source.name || 'Testgerät',
+        test: 'true'
+    };
+    if (type === 'geofence_event') {
+        payload.zoneName = 'TEST_ZONE';
+        payload.action = 'hat ein Test-Ereignis ausgelöst';
+    } else if (type === 'proximity_alert') {
+        payload.distance = '0';
+    } else if (type === 'alarm') {
+        payload.message = 'Test-Notfallalarm';
+    } else if (type === 'stop_alarm') {
+        payload.message = 'Test-Alarm gestoppt';
+    }
+
+    const delivered = await sendFcm(targetId, payload);
+    if (!delivered) {
+        console.warn(`Firebase test delivery failed: type=${type}, source=${sourceId}, target=${targetId}`);
+        return res.status(503).json({ error: 'Firebase message was not accepted for delivery', type, targetId });
+    }
+
+    console.info(`Firebase test accepted: type=${type}, source=${sourceId}, target=${targetId}`);
+    res.status(202).json({ status: 'accepted_by_fcm', type, targetId });
+});
+
 // --- CENTRAL TELEMETRY LOGS ---
 app.post('/v1/telemetry/logs', bodyParser.json({ limit: '2mb' }), async (req, res) => {
     try {
