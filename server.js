@@ -275,9 +275,9 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
 
 function pushUpdate(device, signal = null) {
     if (device) {
-        io.to(device.device_id).emit('location_update', toClientDevice(device));
+        io.to('tracking').emit('location_update', toClientDevice(device));
     }
-    if (signal === 'reload_geofences') io.emit('reload_geofences', true);
+    if (signal === 'reload_geofences') io.to('tracking').emit('reload_geofences', true);
 
     const eventPayload = {
         device_id: device ? device.device_id : "system",
@@ -672,6 +672,22 @@ app.delete('/v1/geofences/:id', async (req, res) => {
 
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
+io.use((socket, next) => {
+    const requestKey = (socket.handshake.headers['x-api-key'] || '').trim();
+    const deviceId = normalizeId(socket.handshake.headers['x-device-id']);
+    if (requestKey !== API_KEY || !deviceId) {
+        return next(new Error('Unauthorized Socket.IO connection'));
+    }
+    socket.data.deviceId = deviceId;
+    next();
+});
+io.on('connection', (socket) => {
+    socket.join('tracking');
+    console.info(`Socket.IO connected: ${socket.data.deviceId}`);
+    socket.on('disconnect', (reason) => {
+        console.info(`Socket.IO disconnected: ${socket.data.deviceId} (${reason})`);
+    });
+});
 
 const grpcServer = new grpc.Server();
 grpcServer.addService(trackingProto.TrackingService.service, {
@@ -688,12 +704,18 @@ grpcServer.addService(trackingProto.TrackingService.service, {
         }
         const sid = crypto.randomUUID(); grpcStreams.set(sid, call);
         call.on('data', async (ev) => {
-            const up = ev.location_update; if (!up) return;
-            const id = normalizeId(up.device_id);
-            if (id) {
+        const up = ev.location_update;
+        const id = normalizeId(up?.device_id || ev.device_id);
+        if (up && id) {
                 const updated = applySmartUpdate(devices[id] || {}, up);
                 if (updated) { devices[id] = updated; pushUpdate(updated); await saveDevices(); }
-            }
+        } else if (id && devices[id]) {
+            call.write(TrackingEventProto.create({
+                device_id: id,
+                timestamp: Date.now(),
+                server_response: { device: devices[id] }
+            }));
+        }
         });
         call.on('end', () => grpcStreams.delete(sid));
         call.on('error', () => grpcStreams.delete(sid));
