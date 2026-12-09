@@ -188,6 +188,7 @@ function toClientDevice(d = {}) {
         offline: !!d.offline,
         status: d.status || "online",
         watcherName: d.watcher_name || "",
+        ssid: d.ssid || "",
         isAwake: !!d.is_awake,
         pointId: d.point_id || "",
         intermediateCoords: Array.isArray(d.intermediate_coords) ? d.intermediate_coords : [],
@@ -246,6 +247,8 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
 
     const watcher = raw.watcher_name ?? raw.watcherName;
     if (watcher !== undefined) d.watcher_name = watcher;
+
+    if (raw.ssid !== undefined) d.ssid = typeof raw.ssid === 'string' ? raw.ssid.trim().slice(0, 128) : '';
 
     const point = raw.point_id ?? raw.pointId;
     if (point !== undefined) d.point_id = point;
