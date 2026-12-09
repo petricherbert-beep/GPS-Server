@@ -514,13 +514,15 @@ app.post('/v1/devices/:id/break-lock/ack', bodyParser.json({ limit: '16kb' }), a
 
 app.post('/v1/devices/:id/watch', async (req, res) => {
     const id = normalizeId(req.params.id);
-    if (id && devices[id]) {
-        devices[id].is_watched = true;
-        devices[id].watcher_name = req.query.watcherName || "Oliver";
-        pushUpdate(devices[id]);
-        sendFcm(id, { type: 'wakeup', deviceId: id, reason: 'watched' });
-        await saveDevices();
-    }
+    if (!id || !devices[id]) return res.sendStatus(404);
+    const watcherId = normalizeId(req.query.watcherId);
+    const registeredWatcherName = watcherId ? devices[watcherId]?.name : null;
+    const requestedWatcherName = typeof req.query.watcherName === 'string' ? req.query.watcherName.trim() : '';
+    devices[id].is_watched = true;
+    devices[id].watcher_name = registeredWatcherName?.trim() || requestedWatcherName || "Unbekannter Watcher";
+    pushUpdate(devices[id]);
+    await sendFcm(id, { type: 'wakeup', deviceId: id, reason: 'watched' });
+    await saveDevices();
     res.sendStatus(200);
 });
 
