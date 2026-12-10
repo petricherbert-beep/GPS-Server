@@ -186,6 +186,8 @@ function toClientDevice(d = {}) {
         geofenceEvent: d.geofence_event || "",
         motionState: d.motion_state || "STILL",
         sats: d.sats,
+        snappedLat: d.snapped_lat,
+        snappedLon: d.snapped_lon,
         visualLat: d.visual_lat,
         visualLon: d.visual_lon,
         offline: !!d.offline,
@@ -258,6 +260,18 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
 
     if (raw.is_wifi_locked !== undefined) d.is_wifi_locked = robustBool(raw.is_wifi_locked);
     else if (raw.isWifiLocked !== undefined) d.is_wifi_locked = robustBool(raw.isWifiLocked);
+
+    const snappedLat = raw.snapped_lat ?? raw.snappedLat;
+    const snappedLon = raw.snapped_lon ?? raw.snappedLon;
+    if (!isOlderPosition && snappedLat !== undefined) d.snapped_lat = Number(snappedLat);
+    if (!isOlderPosition && snappedLon !== undefined) d.snapped_lon = Number(snappedLon);
+    const lockStateProvided = raw.is_locked !== undefined || raw.isLocked !== undefined ||
+        raw.is_wifi_locked !== undefined || raw.isWifiLocked !== undefined;
+    if (lockStateProvided && !d.is_locked && !d.is_wifi_locked &&
+        snappedLat === undefined && snappedLon === undefined) {
+        delete d.snapped_lat;
+        delete d.snapped_lon;
+    }
 
     if (raw.is_watched !== undefined) d.is_watched = robustBool(raw.is_watched);
     else if (raw.isWatched !== undefined) d.is_watched = robustBool(raw.isWatched);
