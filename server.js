@@ -548,9 +548,11 @@ app.get('/v1/telemetry/download/:id', async (req, res) => {
     if (target) res.sendFile(path.join(TELEMETRY_DIR, target));
     else res.sendStatus(404);
 });
-app.post('/v1/devices/:id/request-telemetry', (req, res) => {
-    sendFcm(normalizeId(req.params.id), { type: 'request_telemetry' });
-    res.sendStatus(200);
+app.post('/v1/devices/:id/request-telemetry', async (req, res) => {
+    const id = normalizeId(req.params.id);
+    const sent = await sendFcm(id, { type: 'request_telemetry' });
+    if (!sent) return res.status(503).json({ error: 'Telemetry request could not be delivered' });
+    res.sendStatus(202);
 });
 
 app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req, res) => {
