@@ -576,7 +576,9 @@ app.post('/v1/devices/:id/watch', async (req, res) => {
 app.post('/v1/devices/:id/request-fresh-fix', async (req, res) => {
     const id = normalizeId(req.params.id);
     if (!id || !devices[id]) return res.sendStatus(404);
-    const sent = await sendFcm(id, { type: 'fresh_fix', deviceId: id, reason: 'live_watch' });
+    const requestId = typeof req.query.requestId === 'string' ? req.query.requestId.trim().slice(0, 100) : '';
+    if (!requestId) return res.status(400).json({ error: 'requestId is required' });
+    const sent = await sendFcm(id, { type: 'fresh_fix', deviceId: id, requestId, reason: 'live_watch' });
     if (!sent) return res.status(503).json({ error: 'Fresh GPS fix request could not be delivered' });
     res.sendStatus(202);
 });
