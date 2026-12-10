@@ -38,6 +38,9 @@ const TELEMETRY_DIR = path.join(__dirname, 'telemetry');
 const LOG_DIR = path.join(__dirname, 'server_logs');
 const TELEMETRY_RETENTION_MS = 24 * 60 * 60 * 1000;
 const TELEMETRY_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
+const POSITION_MAX_FIX_AGE_MS = 60 * 1000;
+const POSITION_MAX_FUTURE_SKEW_MS = 10 * 1000;
+const POSITION_MAX_ACCURACY_METERS = 60;
 
 await fs.mkdir(TELEMETRY_DIR, { recursive: true }).catch(() => {});
 await fs.mkdir(LOG_DIR, { recursive: true }).catch(() => {});
@@ -198,6 +201,32 @@ function toClientDevice(d = {}) {
     };
 }
 
+function getPositionUpdateIssue(raw, current = {}, now = Date.now()) {
+    const timestamp = Number(raw.timestamp);
+    const lat = Number(raw.lat);
+    const lon = Number(raw.lon);
+    const accuracy = Number(raw.accuracy);
+    const ageMs = now - timestamp;
+
+    if (!Number.isFinite(timestamp) || timestamp <= 0 ||
+        ageMs < -POSITION_MAX_FUTURE_SKEW_MS || ageMs > POSITION_MAX_FIX_AGE_MS) {
+        return `stale or invalid timestamp (age=${ageMs}ms)`;
+    }
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 ||
+        !Number.isFinite(lon) || lon < -180 || lon > 180 ||
+        (Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001)) {
+        return 'invalid coordinates';
+    }
+    if (!Number.isFinite(accuracy) || accuracy < 1 || accuracy > POSITION_MAX_ACCURACY_METERS) {
+        return `inaccurate fix (${accuracy}m)`;
+    }
+    const currentTimestamp = Number(current.timestamp || 0);
+    if (currentTimestamp > 0 && timestamp < currentTimestamp) {
+        return `older than stored position (${timestamp} < ${currentTimestamp})`;
+    }
+    return null;
+}
+
 /**
  * Partial update logic: Only apply fields that are explicitly provided in the 'raw' object.
  * This preserves metadata (name, tokens) during location-only updates.
@@ -209,8 +238,13 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
 
     d.device_id = id;
     if (raw.name !== undefined) d.name = raw.name;
-    if (raw.lat !== undefined) d.lat = Number(raw.lat);
-    if (raw.lon !== undefined) d.lon = Number(raw.lon);
+    const oldPositionTimestamp = Number(d.timestamp || 0);
+    const incomingPositionTimestamp = Number(raw.timestamp || 0);
+    const isOlderPosition = oldPositionTimestamp > 0 &&
+        incomingPositionTimestamp > 0 &&
+        incomingPositionTimestamp < oldPositionTimestamp;
+    if (!isOlderPosition && raw.lat !== undefined) d.lat = Number(raw.lat);
+    if (!isOlderPosition && raw.lon !== undefined) d.lon = Number(raw.lon);
 
     // Historical offline points must not roll back the current alarm state.
     const isOfflinePoint = raw.offline !== undefined && robustBool(raw.offline);
@@ -261,12 +295,12 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
     if (raw.sats !== undefined) d.sats = Math.round(Number(raw.sats));
     if (raw.temperature !== undefined) d.temperature = Number(raw.temperature);
     if (raw.color !== undefined) d.color = Math.round(Number(raw.color));
-    if (raw.timestamp !== undefined) d.timestamp = Number(raw.timestamp);
+    if (!isOlderPosition && raw.timestamp !== undefined) d.timestamp = incomingPositionTimestamp;
 
     const vLat = raw.visual_lat ?? raw.visualLat;
     const vLon = raw.visual_lon ?? raw.visualLon;
-    if (vLat !== undefined) d.visual_lat = Number(vLat);
-    if (vLon !== undefined) d.visual_lon = Number(vLon);
+    if (!isOlderPosition && vLat !== undefined) d.visual_lat = Number(vLat);
+    if (!isOlderPosition && vLon !== undefined) d.visual_lon = Number(vLon);
 
     const coords = raw.intermediate_coords || raw.intermediatePoints;
     if (Array.isArray(coords)) d.intermediate_coords = coords.map(Number);
@@ -371,11 +405,21 @@ app.post('/v1/location', bodyParser.raw({ type: 'application/x-protobuf', limit:
         let raw = req.body;
         if (Buffer.isBuffer(raw)) raw = LocationUpdateProto.toObject(LocationUpdateProto.decode(raw), { defaults: false, longs: Number });
         const id = normalizeId(raw.device_id || raw.deviceId);
-        if (id) {
-            const updated = applySmartUpdate(devices[id] || {}, raw);
-            if (updated) { devices[id] = updated; pushUpdate(updated); await saveDevices(); }
-            res.sendStatus(200);
-        } else res.sendStatus(400);
+        if (!id) return res.sendStatus(400);
+
+        const issue = getPositionUpdateIssue(raw, devices[id]);
+        if (issue) {
+            console.warn(`Rejected location update for ${id}: ${issue}`);
+            return res.status(422).json({ error: `Position rejected: ${issue}` });
+        }
+
+        const updated = applySmartUpdate(devices[id] || {}, raw);
+        if (updated) {
+            devices[id] = updated;
+            pushUpdate(updated);
+            await saveDevices();
+        }
+        res.sendStatus(200);
     } catch(e){ res.sendStatus(400); }
 });
 
@@ -527,6 +571,14 @@ app.post('/v1/devices/:id/watch', async (req, res) => {
     await sendFcm(id, { type: 'wakeup', deviceId: id, reason: 'watched' });
     await saveDevices();
     res.sendStatus(200);
+});
+
+app.post('/v1/devices/:id/request-fresh-fix', async (req, res) => {
+    const id = normalizeId(req.params.id);
+    if (!id || !devices[id]) return res.sendStatus(404);
+    const sent = await sendFcm(id, { type: 'fresh_fix', deviceId: id, reason: 'live_watch' });
+    if (!sent) return res.status(503).json({ error: 'Fresh GPS fix request could not be delivered' });
+    res.sendStatus(202);
 });
 
 app.post('/v1/devices/:id/unwatch', async (req, res) => {
@@ -741,6 +793,11 @@ grpcServer.addService(trackingProto.TrackingService.service, {
         const up = ev.location_update;
         const id = normalizeId(up?.device_id || ev.device_id);
         if (up && id) {
+                const issue = getPositionUpdateIssue(up, devices[id]);
+                if (issue) {
+                    console.warn(`Rejected gRPC location update for ${id}: ${issue}`);
+                    return;
+                }
                 const updated = applySmartUpdate(devices[id] || {}, up);
                 if (updated) { devices[id] = updated; pushUpdate(updated); await saveDevices(); }
         } else if (id && devices[id]) {
