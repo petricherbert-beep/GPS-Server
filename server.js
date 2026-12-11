@@ -29,10 +29,17 @@ process.on("unhandledRejection", (err) => { console.error("💥 UNHANDLED REJECT
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const API_KEY = (process.env.API_KEY || "test").trim();
+const API_KEY = (process.env.API_KEY || "").trim();
+if (!API_KEY) {
+    console.error("FATAL: API_KEY environment variable is not set. Refusing to start without an API key.");
+    process.exit(1);
+}
+const ENABLE_TEST_ENDPOINT = process.env.ENABLE_TEST_ENDPOINT === 'true';
 const PORT = process.env.PORT || 3000;
 const GRPC_PORT = process.env.GRPC_PORT || 50051;
+const SERVER_STARTED_AT = Date.now();
 const DATA_FILE = path.join(__dirname, 'devices.json');
+const DATA_BACKUP_FILE = `${DATA_FILE}.bak`;
 const GEOFENCE_FILE = path.join(__dirname, 'geofences.json');
 const TELEMETRY_DIR = path.join(__dirname, 'telemetry');
 const LOG_DIR = path.join(__dirname, 'server_logs');
@@ -60,12 +67,22 @@ const trackingProto = grpc.loadPackageDefinition(packageDefinition).tracking;
 const root = protobuf.parse(await fs.readFile(PROTO_PATH, 'utf8')).root;
 
 const LocationUpdateProto = root.lookupType("tracking.LocationUpdateProto");
-const DeviceLocationProto = root.lookupType("tracking.DeviceLocationProto");
 const LocationBatchProto = root.lookupType("tracking.LocationBatchProto");
-const TrackingEventProto = root.lookupType("tracking.TrackingEvent");
+const DeviceLocationProto = root.lookupType("tracking.DeviceLocationProto");
+const TrackingResponseProto = root.lookupType("tracking.TrackingResponse");
+const BatchTrackingResponseProto = root.lookupType("tracking.BatchTrackingResponse");
 
 // --- HELPERS ---
-function normalizeId(id) { return id ? id.trim().toLowerCase() : null; }
+const RESERVED_DEVICE_IDS = new Set([
+    'wakeup-all', 'alarm', 'wakeup', 'break-lock', 'proximity', 'watch', 'unwatch',
+    'request-fresh-fix', 'request-telemetry', 'delete-telemetry', 'register-fcm',
+    'batch', 'location', 'geofences', 'telemetry', 'test', 'health'
+]);
+function normalizeId(id) {
+    if (!id) return null;
+    const normalized = String(id).trim().toLowerCase();
+    return normalized && !RESERVED_DEVICE_IDS.has(normalized) ? normalized : null;
+}
 function hasValue(v) { return v !== undefined && v !== null && v !== ''; }
 
 function robustBool(v) {
@@ -163,15 +180,90 @@ async function cleanupTelemetryData() {
     return telemetryCleanupPromise;
 }
 
-async function saveDevices() {
-    try { await fs.writeFile(DATA_FILE, JSON.stringify(devices, null, 2)); }
-    catch(e) { console.error("Failed to save devices:", e.message); }
+const SAVE_DEBOUNCE_MS = 2000;
+let lastSaveOkAt = 0;
+let lastSaveError = null;
+let scheduledSave = null;
+let saveInFlight = null;
+
+async function writeJsonAtomic(file, value) {
+    const temporaryFile = `${file}.${process.pid}.tmp`;
+    try {
+        await fs.writeFile(temporaryFile, JSON.stringify(value, null, 2));
+        await fs.rename(temporaryFile, file);
+    } finally {
+        await fs.unlink(temporaryFile).catch(e => {
+            if (e.code !== 'ENOENT') console.error(`Failed to remove temporary file ${temporaryFile}:`, e.message);
+        });
+    }
+}
+
+async function writeDevicesAtomic() {
+    const temporaryFile = `${DATA_FILE}.${process.pid}.tmp`;
+    try {
+        await fs.writeFile(temporaryFile, JSON.stringify(devices, null, 2));
+        try {
+            await fs.copyFile(DATA_FILE, DATA_BACKUP_FILE);
+        } catch (e) {
+            if (e.code !== 'ENOENT') throw e;
+        }
+        await fs.rename(temporaryFile, DATA_FILE);
+        lastSaveOkAt = Date.now();
+        lastSaveError = null;
+        return true;
+    } catch (e) {
+        lastSaveError = e.message;
+        console.error("Failed to save devices:", e.message);
+        return false;
+    } finally {
+        await fs.unlink(temporaryFile).catch(e => {
+            if (e.code !== 'ENOENT') console.error("Failed to remove temporary devices file:", e.message);
+        });
+    }
+}
+
+function saveDevices() {
+    if (scheduledSave) return scheduledSave.promise;
+    let resolveFlush;
+    const promise = new Promise(resolve => { resolveFlush = resolve; });
+    const delay = Math.max(0, SAVE_DEBOUNCE_MS - (Date.now() - lastSaveOkAt));
+    const timer = setTimeout(() => {
+        scheduledSave = null;
+        void flushSaveDevices().then(resolveFlush);
+    }, delay);
+    timer.unref();
+    scheduledSave = { promise, resolve: resolveFlush, timer };
+    return promise;
+}
+
+async function flushSaveDevices() {
+    if (scheduledSave) {
+        clearTimeout(scheduledSave.timer);
+        const { resolve } = scheduledSave;
+        scheduledSave = null;
+        const ok = await flushSaveDevices();
+        resolve(ok);
+        return ok;
+    }
+    if (saveInFlight) {
+        await saveInFlight;
+        if (scheduledSave) return flushSaveDevices();
+        return lastSaveError === null;
+    }
+    saveInFlight = writeDevicesAtomic().finally(() => { saveInFlight = null; });
+    const ok = await saveInFlight;
+    if (scheduledSave) {
+        const retryOk = await flushSaveDevices();
+        return ok && retryOk;
+    }
+    return ok;
 }
 
 /**
  * Maps internal snake_case storage to camelCase for Socket.IO clients.
  */
 function toClientDevice(d = {}) {
+    expireStaleAlarm(d);
     return {
         deviceId: d.device_id || "",
         name: d.name || "",
@@ -179,6 +271,9 @@ function toClientDevice(d = {}) {
         lon: Number(d.lon ?? 0),
         battery: d.battery,
         alarmActive: !!d.alarm_active,
+        alarmId: d.alarm_id || "",
+        alarmReason: d.alarm_reason || "",
+        alarmStartedAt: d.alarm_started_at || 0,
         isLocked: !!d.is_locked,
         isWifiLocked: !!d.is_wifi_locked,
         isWatched: !!d.is_watched,
@@ -196,6 +291,8 @@ function toClientDevice(d = {}) {
         ssid: d.ssid || "",
         isAwake: !!d.is_awake,
         pointId: d.point_id || "",
+        seqNr: d.seq_nr || 0,
+        accident: !!d.accident,
         intermediateCoords: Array.isArray(d.intermediate_coords) ? d.intermediate_coords : [],
         color: d.color,
         timestamp: d.timestamp,
@@ -203,7 +300,7 @@ function toClientDevice(d = {}) {
     };
 }
 
-function getPositionUpdateIssue(raw, current = {}, now = Date.now()) {
+function getPositionRejection(raw, current = {}, now = Date.now()) {
     const timestamp = Number(raw.timestamp);
     const lat = Number(raw.lat);
     const lon = Number(raw.lon);
@@ -212,21 +309,142 @@ function getPositionUpdateIssue(raw, current = {}, now = Date.now()) {
 
     if (!Number.isFinite(timestamp) || timestamp <= 0 ||
         ageMs < -POSITION_MAX_FUTURE_SKEW_MS || ageMs > POSITION_MAX_FIX_AGE_MS) {
-        return `stale or invalid timestamp (age=${ageMs}ms)`;
+        return { reason: 'stale', message: `stale or invalid timestamp (age=${ageMs}ms)` };
     }
     if (!Number.isFinite(lat) || lat < -90 || lat > 90 ||
         !Number.isFinite(lon) || lon < -180 || lon > 180 ||
         (Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001)) {
-        return 'invalid coordinates';
+        return { reason: 'invalid_coordinates', message: 'invalid coordinates' };
     }
     if (!Number.isFinite(accuracy) || accuracy < 1 || accuracy > POSITION_MAX_ACCURACY_METERS) {
-        return `inaccurate fix (${accuracy}m)`;
+        return { reason: 'accuracy', message: `inaccurate fix (${accuracy}m)` };
     }
     const currentTimestamp = Number(current.timestamp || 0);
     if (currentTimestamp > 0 && timestamp < currentTimestamp) {
-        return `older than stored position (${timestamp} < ${currentTimestamp})`;
+        return { reason: 'older', message: `older than stored position (${timestamp} < ${currentTimestamp})` };
     }
     return null;
+}
+
+function getPositionUpdateIssue(raw, current = {}, now = Date.now()) {
+    const rejection = getPositionRejection(raw, current, now);
+    return rejection ? rejection.message : null;
+}
+
+const MAX_PROCESSED_POINT_IDS = 500;
+
+function isProcessedPoint(device, pointId) {
+    return !!pointId && Array.isArray(device?.processed_point_ids) &&
+        device.processed_point_ids.includes(pointId);
+}
+
+function rememberProcessedPoint(device, pointId) {
+    if (!pointId || !device) return;
+    if (!Array.isArray(device.processed_point_ids)) device.processed_point_ids = [];
+    if (!device.processed_point_ids.includes(pointId)) {
+        device.processed_point_ids.push(pointId);
+        while (device.processed_point_ids.length > MAX_PROCESSED_POINT_IDS) {
+            device.processed_point_ids.shift();
+        }
+    }
+}
+
+function getBatchPointRejection(raw) {
+    const timestamp = Number(raw.timestamp);
+    if (raw.timestamp !== undefined && (!Number.isFinite(timestamp) || timestamp <= 0)) {
+        return 'invalid_timestamp';
+    }
+    const hasLat = raw.lat !== undefined;
+    const hasLon = raw.lon !== undefined;
+    const lat = Number(raw.lat);
+    const lon = Number(raw.lon);
+    if ((hasLat && (!Number.isFinite(lat) || lat < -90 || lat > 90)) ||
+        (hasLon && (!Number.isFinite(lon) || lon < -180 || lon > 180)) ||
+        (hasLat && hasLon && Math.abs(lat) < 0.001 && Math.abs(lon) < 0.001)) {
+        return 'invalid_coordinates';
+    }
+    return null;
+}
+
+/**
+ * Alarm state machine (server side).
+ *
+ * A device that missed an alarm-stop (e.g. FCM lost) keeps sounding and its
+ * heartbeats carry alarm_active=true again. Without an epoch check that
+ * would resurrect a stopped alarm on the server. Rules:
+ *  - Activation carrying the exact alarm_id that was last stopped, or a
+ *    legacy id-less activation not newer than the last stop, is rejected.
+ *  - A new alarm_id (new incident) always wins while inactive; while active
+ *    it only supersedes if its started_at is newer than the current one.
+ *  - Explicit endpoint calls (fromEndpoint) are user actions and bypass the
+ *    echo rejection so legacy clients without alarm_id keep working.
+ * Deactivation records alarm_last_stopped_id/at for the echo check.
+ * Additionally an active alarm expires lazily when the device has been
+ * silent (lastSeen) for ALARM_OFFLINE_EXPIRY_MS, so a device that died
+ * mid-alarm does not report "alarm active" forever.
+ */
+const ALARM_OFFLINE_EXPIRY_MS = 15 * 60 * 1000;
+
+function expireStaleAlarm(d, now = Date.now()) {
+    if (!d.alarm_active) return false;
+    const lastSeen = Number(d.lastSeen ?? d.timestamp ?? 0);
+    if (lastSeen > 0 && now - lastSeen > ALARM_OFFLINE_EXPIRY_MS) {
+        d.alarm_active = false;
+        if (d.alarm_id) d.alarm_last_stopped_id = d.alarm_id;
+        d.alarm_last_stopped_at = now;
+        d.alarm_updated_at = now;
+        return true;
+    }
+    return false;
+}
+
+function applyAlarmTransition(d, inc, now = Date.now()) {
+    const incId = inc.alarmId ? String(inc.alarmId) : null;
+    const incStarted = Number(inc.startedAt || 0) > 0 ? Number(inc.startedAt) : 0;
+    if (inc.active) {
+        if (!d.alarm_active) {
+            const stoppedAt = Number(d.alarm_last_stopped_at || 0);
+            const stoppedId = d.alarm_last_stopped_id || null;
+            const isStoppedEcho = !inc.fromEndpoint && (incId
+                ? (stoppedId && incId === stoppedId)
+                : (stoppedAt > 0 && incStarted <= stoppedAt));
+            if (isStoppedEcho) return { changed: false, rejected: true };
+            d.alarm_active = true;
+            d.alarm_id = incId || d.alarm_id || `srv_${now}_${Math.random().toString(36).slice(2, 8)}`;
+            d.alarm_reason = inc.reason ? String(inc.reason).slice(0, 32) : (d.alarm_reason || 'manual');
+            d.alarm_started_at = incStarted || now;
+            d.alarm_updated_at = now;
+            return { changed: true, rejected: false };
+        }
+        let changed = false;
+        const curStarted = Number(d.alarm_started_at || 0);
+        if (incId && d.alarm_id && incId !== d.alarm_id) {
+            const candStarted = incStarted || now;
+            if (candStarted > curStarted) {
+                d.alarm_id = incId;
+                d.alarm_started_at = candStarted;
+                if (inc.reason) d.alarm_reason = String(inc.reason).slice(0, 32);
+                changed = true;
+            } else {
+                return { changed: false, rejected: true };
+            }
+        }
+        if (!d.alarm_id && incId) { d.alarm_id = incId; changed = true; }
+        if (inc.reason && !d.alarm_reason) { d.alarm_reason = String(inc.reason).slice(0, 32); changed = true; }
+        if (changed) d.alarm_updated_at = now;
+        return { changed, rejected: false };
+    }
+    const wasActive = !!d.alarm_active;
+    const stopId = incId || d.alarm_id || null;
+    if (!wasActive && !stopId) return { changed: false, rejected: false };
+    d.alarm_active = false;
+    if (stopId) {
+        d.alarm_id = stopId;
+        d.alarm_last_stopped_id = stopId;
+    }
+    d.alarm_last_stopped_at = now;
+    d.alarm_updated_at = now;
+    return { changed: wasActive, rejected: false };
 }
 
 /**
@@ -250,16 +468,56 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
 
     // Historical offline points must not roll back the current alarm state.
     const isOfflinePoint = raw.offline !== undefined && robustBool(raw.offline);
+    expireStaleAlarm(d);
+    if (!old.alarm_id && !old.alarm_last_stopped_id) {
+        // Startup migration (old = {}): adopt persisted alarm epoch fields.
+        for (const k of ['alarm_id', 'alarm_reason', 'alarm_started_at', 'alarm_last_stopped_id', 'alarm_last_stopped_at']) {
+            if (raw[k] !== undefined) d[k] = raw[k];
+        }
+    }
     if (!isOfflinePoint) {
-        if (raw.alarm_active !== undefined) d.alarm_active = robustBool(raw.alarm_active);
-        else if (raw.alarmActive !== undefined) d.alarm_active = robustBool(raw.alarmActive);
+        const alarmActiveRaw = raw.alarm_active ?? raw.alarmActive;
+        if (alarmActiveRaw !== undefined) {
+            applyAlarmTransition(d, {
+                active: robustBool(alarmActiveRaw),
+                alarmId: raw.alarm_id ?? raw.alarmId ?? null,
+                reason: raw.alarm_reason ?? raw.alarmReason ?? null,
+                // Legacy clients send no started_at: fall back to point time.
+                startedAt: Number(raw.alarm_started_at ?? raw.alarmStartedAt ?? raw.timestamp ?? 0) || 0
+            });
+        }
     }
 
-    if (raw.is_locked !== undefined) d.is_locked = robustBool(raw.is_locked);
-    else if (raw.isLocked !== undefined) d.is_locked = robustBool(raw.isLocked);
+    if (d.seq_nr === undefined && raw.seq_nr !== undefined) d.seq_nr = Number(raw.seq_nr) || 0;
+    if (d.lock_updated_at === undefined && raw.lock_updated_at !== undefined) d.lock_updated_at = Number(raw.lock_updated_at) || 0;
+    if (d.wifi_lock_updated_at === undefined && raw.wifi_lock_updated_at !== undefined) d.wifi_lock_updated_at = Number(raw.wifi_lock_updated_at) || 0;
+    if (!Array.isArray(d.processed_point_ids) && Array.isArray(raw.processed_point_ids)) {
+        d.processed_point_ids = raw.processed_point_ids.slice(-MAX_PROCESSED_POINT_IDS);
+    }
 
-    if (raw.is_wifi_locked !== undefined) d.is_wifi_locked = robustBool(raw.is_wifi_locked);
-    else if (raw.isWifiLocked !== undefined) d.is_wifi_locked = robustBool(raw.isWifiLocked);
+    const lockProvided = raw.is_locked !== undefined || raw.isLocked !== undefined;
+    if (lockProvided) {
+        const incomingLock = robustBool(raw.is_locked ?? raw.isLocked);
+        const pointTimeForLock = incomingPositionTimestamp > 0 ? incomingPositionTimestamp : Date.now();
+        const lastLockChange = Number(d.lock_updated_at || 0);
+        const lockIsStale = lastLockChange > 0 && pointTimeForLock < lastLockChange;
+        if (!lockIsStale) {
+            if (d.is_locked !== incomingLock) d.lock_updated_at = pointTimeForLock;
+            d.is_locked = incomingLock;
+        }
+    }
+
+    const wifiLockProvided = raw.is_wifi_locked !== undefined || raw.isWifiLocked !== undefined;
+    if (wifiLockProvided) {
+        const incomingWifiLock = robustBool(raw.is_wifi_locked ?? raw.isWifiLocked);
+        const pointTimeForWifiLock = incomingPositionTimestamp > 0 ? incomingPositionTimestamp : Date.now();
+        const lastWifiLockChange = Number(d.wifi_lock_updated_at || 0);
+        const wifiLockIsStale = lastWifiLockChange > 0 && pointTimeForWifiLock < lastWifiLockChange;
+        if (!wifiLockIsStale) {
+            if (d.is_wifi_locked !== incomingWifiLock) d.wifi_lock_updated_at = pointTimeForWifiLock;
+            d.is_wifi_locked = incomingWifiLock;
+        }
+    }
 
     const snappedLat = raw.snapped_lat ?? raw.snappedLat;
     const snappedLon = raw.snapped_lon ?? raw.snappedLon;
@@ -319,6 +577,9 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
     const coords = raw.intermediate_coords || raw.intermediatePoints;
     if (Array.isArray(coords)) d.intermediate_coords = coords.map(Number);
 
+    if (raw.accident !== undefined) d.accident = robustBool(raw.accident);
+
+    if (updateLastSeen) d.seq_nr = (Number(d.seq_nr || 0)) + 1;
     if (updateLastSeen) d.lastSeen = Date.now();
 
     return d;
@@ -341,9 +602,11 @@ function pushUpdate(device, signal = null) {
         eventPayload.server_response = { device: device };
     }
 
-    const message = TrackingEventProto.create(eventPayload);
+    // gRPC-Loader läuft mit keepCase:true und erwartet snake_case-Objekte
+    // (fromObject). Kein protobufjs-create() darum wickeln: dessen Root
+    // nutzt camelCase-Felder und würde alle Mehrwort-Felder verwerfen.
     for (const [sid, call] of grpcStreams) {
-        try { if (!call.destroyed) call.write(message); else grpcStreams.delete(sid); }
+        try { if (!call.destroyed) call.write(eventPayload); else grpcStreams.delete(sid); }
         catch(e){ grpcStreams.delete(sid); }
     }
 }
@@ -354,7 +617,11 @@ async function sendFcm(targetId, payload) {
     if (!dev?.fcm_token) return false;
     try {
         const stringData = Object.fromEntries(Object.entries(payload).map(([k, v]) => [k, String(v ?? '')]));
-        await admin.messaging().send({ token: dev.fcm_token, data: stringData, android: { priority: 'high' } });
+        // Alarm commands are time-critical: a queued "start" must not be
+        // delivered after a later "stop" (collapse) or hours late (ttl).
+        const isAlarmCmd = payload.type === 'alarm' || payload.type === 'stop_alarm';
+        const android = { priority: 'high', ...(isAlarmCmd ? { ttl: 15 * 60 * 1000, collapseKey: `alarm-${targetId}` } : {}) };
+        await admin.messaging().send({ token: dev.fcm_token, data: stringData, android });
         return true;
     } catch (e) {
         console.error(`FCM Failed for ${targetId}:`, e.message);
@@ -377,9 +644,26 @@ app.use(cors());
 app.use(compression());
 
 app.use((req, res, next) => {
-    if (req.path === '/' || req.path.startsWith('/socket.io')) return next();
+    if (req.path === '/' || req.path === '/health' || req.path.startsWith('/socket.io')) return next();
     if ((req.headers['x-api-key'] || "").trim() !== API_KEY) return res.sendStatus(401);
     next();
+});
+
+app.get('/health', (req, res) => {
+    res.json({
+        status: 'ok',
+        uptimeMs: Date.now() - SERVER_STARTED_AT,
+        startedAt: SERVER_STARTED_AT,
+        devices: Object.keys(devices).length,
+        grpcStreams: grpcStreams.size,
+        sockets: io.of('/').sockets.size,
+        lastSave: {
+            ok: lastSaveError === null,
+            lastOkAt: lastSaveOkAt || null,
+            error: lastSaveError,
+            pending: scheduledSave !== null || saveInFlight !== null
+        }
+    });
 });
 
 app.get('/v1/devices', (req, res) => res.json(
@@ -393,26 +677,26 @@ app.get('/v1/devices/:id', (req, res) => {
     else res.sendStatus(404);
 });
 
-app.post('/v1/device/register-fcm', bodyParser.json({ limit: '16kb' }), async (req, res) => {
+const handleRegisterFcm = async (req, res) => {
     const rawId = req.body?.deviceId || req.body?.device_id;
     const id = typeof rawId === 'string' ? normalizeId(rawId) : null;
-    const senderId = normalizeId(req.headers['x-device-id']);
+    const senderId = normalizeId(req.headers['x-device-id'] || req.headers['X-Device-Id']);
     const token = typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
-    if (!id || id !== senderId || id.length > 128 || !token || token.length > 8192) {
+    if (!id || (senderId && id !== senderId) || id.length > 128 || !token || token.length > 8192) {
         return res.status(400).json({ error: 'Valid deviceId and fcmToken are required' });
     }
 
-    const device = devices[id] || { device_id: id };
+    const device = devices[id] || { device_id: id, name: "Gerät", lat: 0.0, lon: 0.0, timestamp: Date.now() };
     device.fcm_token = token;
     devices[id] = device;
-    try {
-        await fs.writeFile(DATA_FILE, JSON.stringify(devices, null, 2));
-    } catch (e) {
-        console.error(`Failed to persist FCM registration for ${id}:`, e.message);
+    if (!await flushSaveDevices()) {
         return res.status(500).json({ error: 'FCM registration could not be saved' });
     }
     return res.status(200).json({ status: 'registered' });
-});
+};
+
+app.post('/v1/device/register-fcm', bodyParser.json({ limit: '16kb' }), handleRegisterFcm);
+app.post('/v1/devices/register-fcm', bodyParser.json({ limit: '16kb' }), handleRegisterFcm);
 
 app.post('/v1/location', bodyParser.raw({ type: 'application/x-protobuf', limit: '1mb' }), bodyParser.json(), async (req, res) => {
     try {
@@ -420,20 +704,51 @@ app.post('/v1/location', bodyParser.raw({ type: 'application/x-protobuf', limit:
         if (Buffer.isBuffer(raw)) raw = LocationUpdateProto.toObject(LocationUpdateProto.decode(raw), { defaults: false, longs: Number });
         const id = normalizeId(raw.device_id || raw.deviceId);
         if (!id) return res.sendStatus(400);
+        const pointId = raw.point_id || raw.pointId || "";
 
-        const issue = getPositionUpdateIssue(raw, devices[id]);
-        if (issue) {
-            console.warn(`Rejected location update for ${id}: ${issue}`);
-            return res.status(422).json({ error: `Position rejected: ${issue}` });
+        const existing = devices[id];
+        if (existing && isProcessedPoint(existing, pointId)) {
+            const duplicateAck = TrackingResponseProto.fromObject({
+                device: toClientDevice(existing),
+                accepted: true,
+                reason: 'duplicate',
+                serverNow: Date.now(),
+                pointId
+            });
+            res.set('Content-Type', 'application/x-protobuf');
+            return res.status(200).send(Buffer.from(TrackingResponseProto.encode(duplicateAck).finish()));
         }
 
-        const updated = applySmartUpdate(devices[id] || {}, raw);
+        const rejection = getPositionRejection(raw, existing || {});
+        if (rejection) {
+            console.warn(`Rejected location update for ${id}: ${rejection.message}`);
+            return res.status(422).json({
+                accepted: false,
+                reason: rejection.reason,
+                error: `Position rejected: ${rejection.message}`,
+                serverNow: Date.now(),
+                pointId
+            });
+        }
+
+        const updated = applySmartUpdate(existing || {}, raw);
         if (updated) {
+            rememberProcessedPoint(updated, pointId);
             devices[id] = updated;
             pushUpdate(updated);
             await saveDevices();
         }
-        res.sendStatus(200);
+        const ackDevice = updated || existing;
+        if (!ackDevice) return res.sendStatus(400);
+        const ack = TrackingResponseProto.fromObject({
+            device: toClientDevice(ackDevice),
+            accepted: true,
+            reason: '',
+            serverNow: Date.now(),
+            pointId
+        });
+        res.set('Content-Type', 'application/x-protobuf');
+        return res.status(200).send(Buffer.from(TrackingResponseProto.encode(ack).finish()));
     } catch(e){ res.sendStatus(400); }
 });
 
@@ -441,31 +756,85 @@ app.post('/v1/location/batch', bodyParser.raw({ type: 'application/x-protobuf', 
     try {
         const decoded = LocationBatchProto.decode(req.body);
         const batch = LocationBatchProto.toObject(decoded, { defaults: false, longs: Number });
-        let changed = false;
-        if (batch.updates) {
-            for (const up of batch.updates) {
-                const id = normalizeId(up.device_id);
-                if (id) {
-                    const updated = applySmartUpdate(devices[id] || {}, up);
-                    if (updated) { devices[id] = updated; pushUpdate(updated); changed = true; }
-                }
+        const counters = { applied: 0, skippedOlder: 0, invalid: 0, duplicates: 0 };
+        const processedPointIds = [];
+        const affected = new Map();
+        const updates = Array.isArray(batch.updates) ? [...batch.updates] : [];
+        updates.sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
+        for (const up of updates) {
+            const id = normalizeId(up.device_id || up.deviceId);
+            const pointId = up.point_id || up.pointId || "";
+            if (!id || getBatchPointRejection(up)) {
+                counters.invalid++;
+                if (pointId) processedPointIds.push(pointId);
+                continue;
             }
-            if (changed) await saveDevices();
+            const current = devices[id];
+            if (current && isProcessedPoint(current, pointId)) {
+                counters.duplicates++;
+                if (pointId) processedPointIds.push(pointId);
+                continue;
+            }
+            const pointTime = Number(up.timestamp) || 0;
+            const storedTime = Number(current?.timestamp || 0);
+            if (pointTime > 0 && storedTime > 0 && pointTime < storedTime) counters.skippedOlder++;
+            else counters.applied++;
+            const updated = applySmartUpdate(current || {}, up);
+            if (updated) {
+                rememberProcessedPoint(updated, pointId);
+                devices[id] = updated;
+                affected.set(id, updated);
+                if (pointId) processedPointIds.push(pointId);
+            }
         }
-        res.sendStatus(200);
+        for (const device of affected.values()) pushUpdate(device);
+        if (affected.size > 0) await saveDevices();
+        const response = BatchTrackingResponseProto.fromObject({
+            applied: counters.applied,
+            skippedOlder: counters.skippedOlder,
+            invalid: counters.invalid,
+            duplicates: counters.duplicates,
+            processedPointIds
+        });
+        res.set('Content-Type', 'application/x-protobuf');
+        return res.status(200).send(Buffer.from(BatchTrackingResponseProto.encode(response).finish()));
     } catch(e){ res.sendStatus(400); }
+});
+
+app.post('/v1/devices/wakeup-all', async (req, res) => {
+    const targets = Object.values(devices).filter(d => d.fcm_token);
+    const results = await Promise.all(targets.map(d =>
+        sendFcm(d.device_id, { type: 'wakeup', deviceId: d.device_id })
+    ));
+    const delivered = results.filter(Boolean).length;
+    console.info(`Wakeup-all: delivered to ${delivered}/${targets.length} devices`);
+    res.json({ delivered, attempted: targets.length });
 });
 
 app.post('/v1/devices/:id/alarm', async (req, res) => {
     const id = normalizeId(req.params.id);
-    if (!id || !devices[id]) return res.sendStatus(404);
+    if (!id) return res.sendStatus(400);
+
+    // Auto-create minimal device entry if device is not in memory yet (e.g. after server restart)
+    if (!devices[id]) {
+        devices[id] = { device_id: id, name: "Gerät", lat: 0.0, lon: 0.0, alarm_active: false, timestamp: Date.now() };
+    }
 
     const active = req.query.active === 'true';
-    const changed = devices[id].alarm_active !== active;
+    expireStaleAlarm(devices[id]);
+    const { changed, rejected } = applyAlarmTransition(devices[id], {
+        active,
+        alarmId: req.query.alarmId || null,
+        reason: req.query.reason || null,
+        startedAt: Number(req.query.startedAt || 0) || 0,
+        fromEndpoint: true
+    });
     if (changed) {
-        devices[id].alarm_active = active;
         pushUpdate(devices[id]);
         await saveDevices();
+    }
+    if (active && rejected) {
+        return res.status(200).json({ accepted: false, reason: 'stale_alarm' });
     }
 
     // Always deliver stop commands: server state may already be false while a
@@ -475,6 +844,9 @@ app.post('/v1/devices/:id/alarm', async (req, res) => {
         const delivered = await sendFcm(id, {
             type: active ? 'alarm' : 'stop_alarm',
             deviceId: id,
+            alarmId: devices[id].alarm_id || '',
+            reason: devices[id].alarm_reason || '',
+            startedAt: String(devices[id].alarm_started_at || 0),
             message: active ? "Alarm!" : "Stop"
         });
         if (!delivered) return res.status(503).json({ error: "Alarm command could not be delivered to the device" });
@@ -485,6 +857,9 @@ app.post('/v1/devices/:id/alarm', async (req, res) => {
         const notify = {
             type: active ? 'remote_alarm_start' : 'remote_alarm_stop',
             deviceId: id,
+            alarmId: devices[id].alarm_id || '',
+            reason: devices[id].alarm_reason || '',
+            startedAt: String(devices[id].alarm_started_at || 0),
             name,
             title: active ? "ALARM!" : "Alarm beendet",
             message: active ? `${name} hat einen Alarm!` : `Der Alarm von ${name} wurde beendet.`
@@ -623,6 +998,7 @@ app.post('/v1/devices/:id/request-telemetry', async (req, res) => {
     res.sendStatus(202);
 });
 
+if (ENABLE_TEST_ENDPOINT) {
 app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req, res) => {
     const type = typeof req.body?.type === 'string' ? req.body.type : '';
     const targetId = normalizeId(req.body?.targetDeviceId);
@@ -670,6 +1046,7 @@ app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req
     console.info(`Firebase test accepted: type=${type}, source=${sourceId}, target=${targetId}`);
     res.status(202).json({ status: 'accepted_by_fcm', type, targetId });
 });
+}
 
 // --- CENTRAL TELEMETRY LOGS ---
 app.post('/v1/telemetry/logs', bodyParser.json({ limit: '2mb' }), async (req, res) => {
@@ -761,12 +1138,12 @@ app.get('/v1/telemetry/logs', async (req, res) => {
 app.get('/v1/geofences', (req, res) => res.json(Object.values(geofences)));
 app.post('/v1/geofences', bodyParser.json(), async (req, res) => {
     const gf = req.body;
-    if (gf && gf.id) { geofences[gf.id] = gf; await fs.writeFile(GEOFENCE_FILE, JSON.stringify(geofences, null, 2)); pushUpdate(null, 'reload_geofences'); res.sendStatus(200); }
+    if (gf && gf.id) { geofences[gf.id] = gf; await writeJsonAtomic(GEOFENCE_FILE, geofences); pushUpdate(null, 'reload_geofences'); res.sendStatus(200); }
     else res.sendStatus(400);
 });
 app.delete('/v1/geofences/:id', async (req, res) => {
     const id = req.params.id;
-    if (id && geofences[id]) { delete geofences[id]; await fs.writeFile(GEOFENCE_FILE, JSON.stringify(geofences, null, 2)); pushUpdate(null, 'reload_geofences'); }
+    if (id && geofences[id]) { delete geofences[id]; await writeJsonAtomic(GEOFENCE_FILE, geofences); pushUpdate(null, 'reload_geofences'); }
     res.sendStatus(200);
 });
 
@@ -796,8 +1173,7 @@ grpcServer.addService(trackingProto.TrackingService.service, {
         const reqKey = call.request?.api_key;
         if (metaKey !== API_KEY && reqKey !== API_KEY) return cb({ code: grpc.status.UNAUTHENTICATED });
         cb(null, { devices: Object.values(devices)
-            .filter(d => d.lat !== undefined && d.lon !== undefined)
-            .map(d => DeviceLocationProto.create(d)) });
+            .filter(d => d.lat !== undefined && d.lon !== undefined) });
     },
     TrackLocation: (call) => {
         if (call.metadata.get('x-api-key')?.[0] !== API_KEY) {
@@ -809,19 +1185,23 @@ grpcServer.addService(trackingProto.TrackingService.service, {
         const up = ev.location_update;
         const id = normalizeId(up?.device_id || ev.device_id);
         if (up && id) {
+                if (isProcessedPoint(devices[id], up.point_id || up.pointId || "")) return;
                 const issue = getPositionUpdateIssue(up, devices[id]);
                 if (issue) {
                     console.warn(`Rejected gRPC location update for ${id}: ${issue}`);
                     return;
                 }
                 const updated = applySmartUpdate(devices[id] || {}, up);
-                if (updated) { devices[id] = updated; pushUpdate(updated); await saveDevices(); }
+                if (updated) {
+                    rememberProcessedPoint(updated, up.point_id || up.pointId || "");
+                    devices[id] = updated; pushUpdate(updated); await saveDevices();
+                }
         } else if (id && devices[id]) {
-            call.write(TrackingEventProto.create({
+            call.write({
                 device_id: id,
                 timestamp: Date.now(),
                 server_response: { device: devices[id] }
-            }));
+            });
         }
         });
         call.on('end', () => grpcStreams.delete(sid));
@@ -852,7 +1232,29 @@ async function start() {
     telemetryCleanupTimer.unref();
 
     try {
-        const stored = JSON.parse(await fs.readFile(DATA_FILE, 'utf8'));
+        let stored;
+        try {
+            stored = JSON.parse(await fs.readFile(DATA_FILE, 'utf8'));
+            if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+                throw new Error('devices.json does not contain a JSON object');
+            }
+        } catch (mainError) {
+            try {
+                stored = JSON.parse(await fs.readFile(DATA_BACKUP_FILE, 'utf8'));
+                if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+                    throw new Error('devices.json.bak does not contain a JSON object');
+                }
+                console.error(`CRITICAL: Loading ${DATA_FILE} failed (${mainError.message}); recovered ${Object.keys(stored).length} devices from ${DATA_BACKUP_FILE}.`);
+            } catch (backupError) {
+                if (mainError.code === 'ENOENT' && backupError.code === 'ENOENT') {
+                    console.warn(`No devices file found at ${DATA_FILE}; starting with an empty device store.`);
+                    stored = {};
+                } else {
+                    console.error(`FATAL: Neither ${DATA_FILE} (${mainError.message}) nor ${DATA_BACKUP_FILE} (${backupError.message}) could be loaded. Refusing to start with an empty device store.`);
+                    process.exit(1);
+                }
+            }
+        }
         const migrated = {};
         for (const [key, raw] of Object.entries(stored)) {
             const id = normalizeId(raw.device_id || raw.deviceId || key);
@@ -861,9 +1263,12 @@ async function start() {
             if (normalized) migrated[id] = { ...normalized, lastSeen: raw.lastSeen || Date.now() };
         }
         devices = migrated;
-        await saveDevices();
+        await flushSaveDevices();
         console.log(`📦 Loaded and migrated ${Object.keys(devices).length} devices.`);
-    } catch(e){ devices = {}; }
+    } catch(e){
+        console.error("FATAL: Failed to load devices:", e);
+        process.exit(1);
+    }
     try { geofences = JSON.parse(await fs.readFile(GEOFENCE_FILE, 'utf8')); } catch(e){ geofences = {}; }
     await initFirebase();
     server.listen(PORT, () => console.log(`🚀 Port ${PORT}`));
@@ -871,4 +1276,18 @@ async function start() {
         if (!err) grpcServer.start();
     });
 }
+
+let shuttingDown = false;
+async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.info(`${signal} received, flushing pending device save...`);
+    await flushSaveDevices();
+    server.close();
+    grpcServer.tryShutdown(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000);
+}
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+
 start();
