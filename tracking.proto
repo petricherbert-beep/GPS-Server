@@ -5,7 +5,7 @@ package tracking;
 option java_package = "com.example.gpstrackingapp.proto";
 option java_multiple_files = true;
 
-// 🔥 MASTER SCHEMA V357 - FULL OPTIONAL SUPPORT
+// 🔥 MASTER SCHEMA V376 - FULL OPTIONAL SUPPORT & DRIFT FIX (K13)
 
 message LocationUpdateProto {
   string device_id = 1;
@@ -38,6 +38,11 @@ message LocationUpdateProto {
   optional string ssid = 28;
   optional double snapped_lat = 29;
   optional double snapped_lon = 30;
+  optional string alarm_id = 31;
+  optional string alarm_reason = 32;
+  optional int64 alarm_started_at = 33;
+  int64 seq_nr = 34;
+  bool accident = 35;
 }
 
 message DeviceLocationProto {
@@ -71,6 +76,19 @@ message DeviceLocationProto {
   optional string ssid = 28;
   optional double snapped_lat = 29;
   optional double snapped_lon = 30;
+  optional string alarm_id = 31;
+  optional string alarm_reason = 32;
+  optional int64 alarm_started_at = 33;
+  int64 seq_nr = 34;
+  bool accident = 35;
+}
+
+message BatchTrackingResponse {
+  int32 applied = 1;
+  repeated string processed_point_ids = 2;
+  int32 skipped_older = 3;
+  int32 invalid = 4;
+  int32 duplicates = 5;
 }
 
 message LocationBatchProto {
@@ -90,6 +108,10 @@ message TrackingResponse {
     DeviceLocationProto device = 1;
     bool reload_geofences = 2;
   }
+  bool accepted = 3;
+  string reason = 4;
+  int64 server_now = 5;
+  string point_id = 6;
 }
 
 message TrackingEvent {
