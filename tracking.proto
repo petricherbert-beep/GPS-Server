@@ -36,6 +36,8 @@ message LocationUpdateProto {
   repeated double intermediate_coords = 26;
   bool is_wifi_locked = 27;
   optional string ssid = 28;
+  optional double snapped_lat = 29;
+  optional double snapped_lon = 30;
 }
 
 message DeviceLocationProto {
@@ -67,6 +69,8 @@ message DeviceLocationProto {
   repeated double intermediate_coords = 26;
   bool is_wifi_locked = 27;
   optional string ssid = 28;
+  optional double snapped_lat = 29;
+  optional double snapped_lon = 30;
 }
 
 message LocationBatchProto {
