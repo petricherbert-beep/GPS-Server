@@ -58,6 +58,7 @@ let firebaseReady = false;
 const grpcStreams = new Map();
 const logFileLocks = new Map();
 const pendingBreakLockCommands = new Map();
+const lastGeofencePushAt = new Map();
 let telemetryCleanupPromise = null;
 
 // --- PROTOBUF ---
@@ -545,6 +546,7 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
 
     const gf = raw.geofence_event ?? raw.geofenceEvent;
     if (gf !== undefined) d.geofence_event = gf;
+    else if (raw.lat !== undefined && raw.lon !== undefined) d.geofence_event = '';
 
     const motion = raw.motion_state ?? raw.motionState;
     if (motion !== undefined) d.motion_state = motion;
@@ -627,6 +629,73 @@ async function sendFcm(targetId, payload) {
         console.error(`FCM Failed for ${targetId}:`, e.message);
         return false;
     }
+}
+
+const GEOFENCE_PUSH_DEDUP_MS = 15 * 1000;
+const GEOFENCE_EVENT_MAX_AGE_MS = 5 * 60 * 1000;
+
+function parseGeofenceEvent(rawEvent) {
+    if (typeof rawEvent !== 'string') return null;
+    const match = rawEvent.trim().match(/^(enter|exit):(.+)$/i);
+    if (!match) return null;
+    const transition = match[1].toLowerCase();
+    const zoneName = match[2].trim();
+    if (!zoneName) return null;
+    return {
+        transition,
+        zoneName,
+        action: transition === 'enter' ? 'betreten' : 'verlassen'
+    };
+}
+
+async function notifyGeofenceTransition(device, raw, now = Date.now()) {
+    if (!device?.device_id) return;
+    if (raw?.offline !== undefined && robustBool(raw.offline)) return;
+    const pointTime = Number(raw?.timestamp || 0);
+    if (pointTime > 0 && now - pointTime > GEOFENCE_EVENT_MAX_AGE_MS) return;
+
+    const parsed = parseGeofenceEvent(raw?.geofence_event ?? raw?.geofenceEvent);
+    if (!parsed) return;
+
+    const dedupKey = `${device.device_id}|${parsed.transition}|${parsed.zoneName.toLowerCase()}`;
+    const lastSent = lastGeofencePushAt.get(dedupKey) || 0;
+    if (now - lastSent < GEOFENCE_PUSH_DEDUP_MS) return;
+    lastGeofencePushAt.set(dedupKey, now);
+    if (lastGeofencePushAt.size > 500) {
+        for (const [k, ts] of lastGeofencePushAt.entries()) {
+            if (now - ts > GEOFENCE_PUSH_DEDUP_MS * 4) lastGeofencePushAt.delete(k);
+        }
+    }
+
+    const deviceName = (device.name || '').trim() || 'Ein Gerät';
+    const payload = {
+        type: 'geofence_event',
+        deviceId: device.device_id,
+        deviceName,
+        zoneName: parsed.zoneName,
+        transition: parsed.transition,
+        action: parsed.action,
+        title: `Geofence: ${parsed.zoneName}`,
+        message: `${deviceName} hat ${parsed.zoneName} ${parsed.action}`
+    };
+
+    const recipients = Object.values(devices).filter(t => t.fcm_token && t.device_id !== device.device_id);
+    if (recipients.length === 0) return;
+
+    const results = await Promise.all(recipients.map(async target => ({
+        deviceId: target.device_id,
+        delivered: await sendFcm(target.device_id, payload)
+    })));
+    const deliveredCount = results.filter(r => r.delivered).length;
+    console.info(`Geofence FCM (${parsed.transition}:${parsed.zoneName} by ${device.device_id}): delivered to ${deliveredCount}/${recipients.length} devices`);
+}
+
+async function broadcastGeofenceReload(excludeDeviceId = null) {
+    const targets = Object.values(devices).filter(d => d.fcm_token && d.device_id !== excludeDeviceId);
+    if (targets.length === 0) return;
+    await Promise.allSettled(targets.map(d =>
+        sendFcm(d.device_id, { type: 'reload_geofences', deviceId: d.device_id })
+    ));
 }
 
 // --- APP & STORAGE ---
@@ -737,6 +806,7 @@ app.post('/v1/location', bodyParser.raw({ type: 'application/x-protobuf', limit:
             devices[id] = updated;
             pushUpdate(updated);
             await saveDevices();
+            await notifyGeofenceTransition(updated, raw);
         }
         const ackDevice = updated || existing;
         if (!ackDevice) return res.sendStatus(400);
@@ -759,6 +829,7 @@ app.post('/v1/location/batch', bodyParser.raw({ type: 'application/x-protobuf', 
         const counters = { applied: 0, skippedOlder: 0, invalid: 0, duplicates: 0 };
         const processedPointIds = [];
         const affected = new Map();
+        const geofenceCandidates = [];
         const updates = Array.isArray(batch.updates) ? [...batch.updates] : [];
         updates.sort((a, b) => (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
         for (const up of updates) {
@@ -784,11 +855,17 @@ app.post('/v1/location/batch', bodyParser.raw({ type: 'application/x-protobuf', 
                 rememberProcessedPoint(updated, pointId);
                 devices[id] = updated;
                 affected.set(id, updated);
+                if (parseGeofenceEvent(up.geofence_event ?? up.geofenceEvent)) {
+                    geofenceCandidates.push({ device: updated, raw: up });
+                }
                 if (pointId) processedPointIds.push(pointId);
             }
         }
         for (const device of affected.values()) pushUpdate(device);
         if (affected.size > 0) await saveDevices();
+        for (const candidate of geofenceCandidates) {
+            await notifyGeofenceTransition(candidate.device, candidate.raw);
+        }
         const response = BatchTrackingResponseProto.fromObject({
             applied: counters.applied,
             skippedOlder: counters.skippedOlder,
@@ -1138,12 +1215,26 @@ app.get('/v1/telemetry/logs', async (req, res) => {
 app.get('/v1/geofences', (req, res) => res.json(Object.values(geofences)));
 app.post('/v1/geofences', bodyParser.json(), async (req, res) => {
     const gf = req.body;
-    if (gf && gf.id) { geofences[gf.id] = gf; await writeJsonAtomic(GEOFENCE_FILE, geofences); pushUpdate(null, 'reload_geofences'); res.sendStatus(200); }
-    else res.sendStatus(400);
+    const senderId = normalizeId(req.headers['x-device-id'] || req.headers['X-Device-Id']);
+    if (gf && gf.id) {
+        geofences[gf.id] = gf;
+        await writeJsonAtomic(GEOFENCE_FILE, geofences);
+        pushUpdate(null, 'reload_geofences');
+        void broadcastGeofenceReload(senderId);
+        res.sendStatus(200);
+    } else {
+        res.sendStatus(400);
+    }
 });
 app.delete('/v1/geofences/:id', async (req, res) => {
     const id = req.params.id;
-    if (id && geofences[id]) { delete geofences[id]; await writeJsonAtomic(GEOFENCE_FILE, geofences); pushUpdate(null, 'reload_geofences'); }
+    const senderId = normalizeId(req.headers['x-device-id'] || req.headers['X-Device-Id']);
+    if (id && geofences[id]) {
+        delete geofences[id];
+        await writeJsonAtomic(GEOFENCE_FILE, geofences);
+        pushUpdate(null, 'reload_geofences');
+        void broadcastGeofenceReload(senderId);
+    }
     res.sendStatus(200);
 });
 
@@ -1195,6 +1286,7 @@ grpcServer.addService(trackingProto.TrackingService.service, {
                 if (updated) {
                     rememberProcessedPoint(updated, up.point_id || up.pointId || "");
                     devices[id] = updated; pushUpdate(updated); await saveDevices();
+                    await notifyGeofenceTransition(updated, up);
                 }
         } else if (id && devices[id]) {
             call.write({
