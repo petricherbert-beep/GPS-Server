@@ -34,6 +34,7 @@ if (!API_KEY) {
     console.error("FATAL: API_KEY environment variable is not set. Refusing to start without an API key.");
     process.exit(1);
 }
+const AERODATABOX_API_KEY = (process.env.AERODATABOX_API_KEY || "").trim();
 const ENABLE_TEST_ENDPOINT = process.env.ENABLE_TEST_ENDPOINT === 'true';
 const PORT = process.env.PORT || 3000;
 const GRPC_PORT = process.env.GRPC_PORT || 50051;
@@ -59,6 +60,7 @@ const grpcStreams = new Map();
 const logFileLocks = new Map();
 const pendingBreakLockCommands = new Map();
 const lastGeofencePushAt = new Map();
+const aircraftRouteCache = new Map();
 let telemetryCleanupPromise = null;
 
 // --- PROTOBUF ---
@@ -733,6 +735,92 @@ app.get('/health', (req, res) => {
             pending: scheduledSave !== null || saveInFlight !== null
         }
     });
+});
+
+app.get('/v1/flights/callsign/:callsign', async (req, res) => {
+    const callsign = String(req.params.callsign || '').trim().toUpperCase().replace(/\s+/g, '');
+    const date = String(req.query.date || '').trim();
+    if (!/^[A-Z0-9]{2,10}$/.test(callsign) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+        Number.isNaN(Date.parse(`${date}T00:00:00Z`)) ||
+        new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) {
+        return res.status(400).json({ error: 'invalid_callsign_or_date' });
+    }
+    if (!AERODATABOX_API_KEY) {
+        return res.status(503).json({ error: 'flight_route_provider_not_configured' });
+    }
+
+    const cacheKey = `${callsign}:${date}`;
+    const cached = aircraftRouteCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+        return cached.route ? res.json(cached.route) : res.sendStatus(404);
+    }
+
+    try {
+        const upstreamUrl = new URL(
+            `https://api.aerodatabox.com/flights/CallSign/${encodeURIComponent(callsign)}/${date}`
+        );
+        upstreamUrl.searchParams.set('dateLocalRole', 'Both');
+        const upstream = await fetch(upstreamUrl, {
+            headers: { 'X-Api-Key': AERODATABOX_API_KEY, Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000)
+        });
+        if (upstream.status === 204 || upstream.status === 404) {
+            aircraftRouteCache.set(cacheKey, { route: null, expiresAt: Date.now() + 15 * 60 * 1000 });
+            return res.sendStatus(404);
+        }
+        if (!upstream.ok) {
+            console.error(`AeroDataBox callsign lookup failed with HTTP ${upstream.status}`);
+            return res.status(502).json({ error: 'flight_route_provider_failed' });
+        }
+
+        const flights = await upstream.json();
+        const normalizeCallsign = value => String(value || '').toUpperCase().replace(/\s+/g, '');
+        const flight = (Array.isArray(flights) ? flights : [])
+            .filter(item => !item.callSign || normalizeCallsign(item.callSign) === callsign)
+            .find(item => item.departure?.airport && item.arrival?.airport);
+        if (!flight) {
+            aircraftRouteCache.set(cacheKey, { route: null, expiresAt: Date.now() + 15 * 60 * 1000 });
+            return res.sendStatus(404);
+        }
+
+        const toAirport = airport => {
+            const location = airport.location || {};
+            const latitude = Number(location.lat);
+            const longitude = Number(location.lon);
+            return {
+                code: airport.icao || airport.iata || null,
+                name: airport.name || null,
+                latitude: Number.isFinite(latitude) ? latitude : null,
+                longitude: Number.isFinite(longitude) ? longitude : null
+            };
+        };
+        const origin = toAirport(flight.departure.airport);
+        const destination = toAirport(flight.arrival.airport);
+        const route = {
+            originCode: origin.code,
+            destinationCode: destination.code,
+            originName: origin.name,
+            destinationName: destination.name,
+            originLatitude: origin.latitude,
+            originLongitude: origin.longitude,
+            destinationLatitude: destination.latitude,
+            destinationLongitude: destination.longitude,
+            airlineName: flight.airline?.name || null
+        };
+        aircraftRouteCache.set(cacheKey, { route, expiresAt: Date.now() + 6 * 60 * 60 * 1000 });
+        if (aircraftRouteCache.size > 500) {
+            const now = Date.now();
+            for (const [key, value] of aircraftRouteCache) {
+                if (value.expiresAt <= now || aircraftRouteCache.size > 500) aircraftRouteCache.delete(key);
+                if (aircraftRouteCache.size <= 400) break;
+            }
+        }
+        return res.json(route);
+    } catch (error) {
+        console.error('AeroDataBox callsign lookup failed:', error);
+        return res.status(502).json({ error: 'flight_route_provider_failed' });
+    }
 });
 
 app.get('/v1/devices', (req, res) => res.json(
