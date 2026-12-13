@@ -564,7 +564,9 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
         const ssidIsStale = lastSsidChange > 0 && pointTimeForSsid < lastSsidChange;
         if (!ssidIsStale) {
             const nextSsid = typeof raw.ssid === 'string' ? raw.ssid.trim().slice(0, 128) : '';
-            if (d.ssid !== nextSsid) d.ssid_updated_at = pointTimeForSsid;
+            // Always bump the confirmation timestamp (not only on change), so an
+            // old offline batch point cannot overwrite a newer SSID state.
+            d.ssid_updated_at = pointTimeForSsid;
             d.ssid = nextSsid;
         }
     }
@@ -788,8 +790,13 @@ app.get('/v1/flights/callsign/:callsign', async (req, res) => {
                 continue;
             }
             if (!upstream.ok) {
-                console.error(`AeroDataBox callsign lookup failed with HTTP ${upstream.status}`);
-                return res.status(502).json({ error: 'flight_route_provider_failed' });
+                const upstreamMessage = (await upstream.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300);
+                console.error(`AeroDataBox callsign lookup failed with HTTP ${upstream.status}: ${upstreamMessage}`);
+                return res.status(502).json({
+                    error: 'flight_route_provider_failed',
+                    upstreamStatus: upstream.status,
+                    upstreamMessage: upstreamMessage || undefined
+                });
             }
 
             const flights = await upstream.json();
