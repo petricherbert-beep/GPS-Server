@@ -558,7 +558,16 @@ function applySmartUpdate(old = {}, raw = {}, updateLastSeen = true) {
     const watcher = raw.watcher_name ?? raw.watcherName;
     if (watcher !== undefined) d.watcher_name = watcher;
 
-    if (raw.ssid !== undefined) d.ssid = typeof raw.ssid === 'string' ? raw.ssid.trim().slice(0, 128) : '';
+    if (raw.ssid !== undefined) {
+        const pointTimeForSsid = incomingPositionTimestamp > 0 ? incomingPositionTimestamp : Date.now();
+        const lastSsidChange = Number(d.ssid_updated_at || 0);
+        const ssidIsStale = lastSsidChange > 0 && pointTimeForSsid < lastSsidChange;
+        if (!ssidIsStale) {
+            const nextSsid = typeof raw.ssid === 'string' ? raw.ssid.trim().slice(0, 128) : '';
+            if (d.ssid !== nextSsid) d.ssid_updated_at = pointTimeForSsid;
+            d.ssid = nextSsid;
+        }
+    }
 
     const point = raw.point_id ?? raw.pointId;
     if (point !== undefined) d.point_id = point;
@@ -757,28 +766,38 @@ app.get('/v1/flights/callsign/:callsign', async (req, res) => {
     }
 
     try {
-        const upstreamUrl = new URL(
-            `https://api.aerodatabox.com/flights/CallSign/${encodeURIComponent(callsign)}/${date}`
-        );
-        upstreamUrl.searchParams.set('dateLocalRole', 'Both');
-        const upstream = await fetch(upstreamUrl, {
-            headers: { 'X-Api-Key': AERODATABOX_API_KEY, Accept: 'application/json' },
-            signal: AbortSignal.timeout(8000)
+        const requestedDate = new Date(`${date}T00:00:00Z`);
+        const datesToTry = [-1, 0, 1].map(offset => {
+            const candidate = new Date(requestedDate);
+            candidate.setUTCDate(candidate.getUTCDate() + offset);
+            return candidate.toISOString().slice(0, 10);
         });
-        if (upstream.status === 204 || upstream.status === 404) {
-            aircraftRouteCache.set(cacheKey, { route: null, expiresAt: Date.now() + 15 * 60 * 1000 });
-            return res.sendStatus(404);
-        }
-        if (!upstream.ok) {
-            console.error(`AeroDataBox callsign lookup failed with HTTP ${upstream.status}`);
-            return res.status(502).json({ error: 'flight_route_provider_failed' });
-        }
+        const normalizeCallsign = value => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-        const flights = await upstream.json();
-        const normalizeCallsign = value => String(value || '').toUpperCase().replace(/\s+/g, '');
-        const flight = (Array.isArray(flights) ? flights : [])
-            .filter(item => !item.callSign || normalizeCallsign(item.callSign) === callsign)
-            .find(item => item.departure?.airport && item.arrival?.airport);
+        let flight = null;
+        for (const candidateDate of datesToTry) {
+            const upstreamUrl = new URL(
+                `https://api.aerodatabox.com/flights/CallSign/${encodeURIComponent(callsign)}/${candidateDate}`
+            );
+            upstreamUrl.searchParams.set('dateLocalRole', 'Both');
+            const upstream = await fetch(upstreamUrl, {
+                headers: { 'X-Api-Key': AERODATABOX_API_KEY, Accept: 'application/json' },
+                signal: AbortSignal.timeout(8000)
+            });
+            if (upstream.status === 204 || upstream.status === 404) {
+                continue;
+            }
+            if (!upstream.ok) {
+                console.error(`AeroDataBox callsign lookup failed with HTTP ${upstream.status}`);
+                return res.status(502).json({ error: 'flight_route_provider_failed' });
+            }
+
+            const flights = await upstream.json();
+            flight = (Array.isArray(flights) ? flights : [])
+                .filter(item => !item.callSign || normalizeCallsign(item.callSign) === callsign)
+                .find(item => item.departure?.airport && item.arrival?.airport);
+            if (flight) break;
+        }
         if (!flight) {
             aircraftRouteCache.set(cacheKey, { route: null, expiresAt: Date.now() + 15 * 60 * 1000 });
             return res.sendStatus(404);
@@ -1106,6 +1125,10 @@ app.post('/v1/devices/:id/break-lock/ack', bodyParser.json({ limit: '16kb' }), a
     if (devices[id]) {
         devices[id].is_locked = false;
         devices[id].is_wifi_locked = false;
+        devices[id].ssid = '';
+        devices[id].ssid_updated_at = Date.now();
+        delete devices[id].snapped_lat;
+        delete devices[id].snapped_lon;
         pushUpdate(devices[id]);
         await saveDevices();
     }
@@ -1123,6 +1146,7 @@ app.post('/v1/devices/:id/watch', async (req, res) => {
     devices[id].watcher_name = registeredWatcherName?.trim() || requestedWatcherName || "Unbekannter Watcher";
     pushUpdate(devices[id]);
     await sendFcm(id, { type: 'wakeup', deviceId: id, reason: 'watched' });
+    await sendFcm(id, { type: 'being_watched', deviceId: id, isWatched: 'true', watcherName: devices[id].watcher_name });
     await saveDevices();
     res.sendStatus(200);
 });
@@ -1143,6 +1167,7 @@ app.post('/v1/devices/:id/unwatch', async (req, res) => {
         devices[id].is_watched = false;
         devices[id].watcher_name = "";
         pushUpdate(devices[id]);
+        await sendFcm(id, { type: 'being_watched', deviceId: id, isWatched: 'false' });
         await saveDevices();
     }
     res.sendStatus(200);
