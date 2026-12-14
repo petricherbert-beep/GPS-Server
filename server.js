@@ -736,6 +736,7 @@ app.get('/health', (req, res) => {
         status: 'ok',
         uptimeMs: Date.now() - SERVER_STARTED_AT,
         startedAt: SERVER_STARTED_AT,
+        testEndpointEnabled: ENABLE_TEST_ENDPOINT,
         devices: Object.keys(devices).length,
         grpcStreams: grpcStreams.size,
         sockets: io.of('/').sockets.size,
@@ -1069,7 +1070,9 @@ app.post('/v1/devices/:id/alarm', async (req, res) => {
 
 app.post('/v1/devices/:id/wakeup', async (req, res) => {
     const id = normalizeId(req.params.id);
-    if (id) sendFcm(id, { type: 'wakeup', deviceId: id });
+    if (!id) return res.sendStatus(400);
+    const delivered = await sendFcm(id, { type: 'wakeup', deviceId: id });
+    if (!delivered) return res.status(503).json({ error: 'Wakeup could not be delivered to the device' });
     res.sendStatus(200);
 });
 
@@ -1195,8 +1198,14 @@ app.post('/v1/devices/:id/request-telemetry', async (req, res) => {
     res.sendStatus(202);
 });
 
-if (ENABLE_TEST_ENDPOINT) {
+// Always registered so clients get a precise JSON error instead of an
+// opaque Express 404 when tests are disabled (route still sits behind the
+// API-key middleware above, and stays inert unless explicitly enabled).
 app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req, res) => {
+    if (!ENABLE_TEST_ENDPOINT) {
+        return res.status(503).json({ error: 'test_endpoint_disabled' });
+    }
+
     const type = typeof req.body?.type === 'string' ? req.body.type : '';
     const targetId = normalizeId(req.body?.targetDeviceId);
     const sourceId = normalizeId(req.body?.sourceDeviceId);
@@ -1224,8 +1233,12 @@ app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req
         test: 'true'
     };
     if (type === 'geofence_event') {
+        // Same shape as notifyGeofenceTransition so tests exercise the real handler path.
         payload.zoneName = 'TEST_ZONE';
-        payload.action = 'hat ein Test-Ereignis ausgelöst';
+        payload.transition = 'enter';
+        payload.action = 'betreten';
+        payload.title = 'Geofence: TEST_ZONE';
+        payload.message = `${source.name || 'Testgerät'} hat TEST_ZONE betreten (Test)`;
     } else if (type === 'proximity_alert') {
         payload.distance = '0';
     } else if (type === 'alarm') {
@@ -1243,7 +1256,6 @@ app.post('/v1/test/notification', bodyParser.json({ limit: '16kb' }), async (req
     console.info(`Firebase test accepted: type=${type}, source=${sourceId}, target=${targetId}`);
     res.status(202).json({ status: 'accepted_by_fcm', type, targetId });
 });
-}
 
 // --- CENTRAL TELEMETRY LOGS ---
 app.post('/v1/telemetry/logs', bodyParser.json({ limit: '2mb' }), async (req, res) => {
